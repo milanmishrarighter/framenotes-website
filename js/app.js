@@ -3,7 +3,7 @@ import { Store, Settings, takeTokenFromUrl } from './store.js';
 import { sync } from './sync.js';
 import { keyFor, idForKey, newProject, projectKeys, FM } from './model.js';
 import { Player } from './player.js';
-import { linkProjects } from './link.js';
+import { linkProjects, openLinkDialog } from './link.js';
 import { dialog, choose, esc } from './ui.js';
 
 const $ = id => document.getElementById(id);
@@ -55,14 +55,50 @@ async function openHandle(h, intoProject = null) {
 }
 
 function startPlayer(p, file, key) {
-  player = new Player(p, file, key, () => { player = null; renderLibrary(); });
+  const me = new Player(p, file, key, () => { if (player === me) player = null; renderLibrary(); });
+  player = me;
+  me.switchToPc = () => switchToPc(me);
   window.__player = player;
   player.reopen = np => { player.p = np; player._bindTitle && player._bindTitle(); player._renderNotes(); player._updateLinkBtn(); player.dirty = true; player._draw(); };
-  player.open();
+  return player.open();
+}
+
+/** From the phone file to the PC (high-res) copy: choose it, open it, line the two up. */
+async function switchToPc(cur) {
+  const ok = await dialog({
+    title: 'Watch this movie in the PC file',
+    body: `<p>Choose the high-res copy of <b>${esc(cur.p.displayName)}</b> on this PC. Next you line it up with the phone file you're watching now (usually nothing to change), and from then on this movie opens in the PC file, with all ${cur.p.notes.length} notes.</p>`,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Choose the PC file…', value: 'ok', cls: 'primary' }],
+  });
+  if (ok !== 'ok') return;
+  const h = await pickHandle();
+  if (!h) return;
+  const file = await fileOf(h);
+  if (!file) return;
+  const key = keyFor(file.name, file.size);
+  if (key === cur.fileKey) return;
+  if (!h.file) await Store.saveHandle(key, h);
+  const phoneFile = cur.file;
+  const phoneProject = cur.p;
+  await cur.close();
+  const all = await Store.allProjects();
+  let p = all.find(x => projectKeys(x).includes(key));
+  if (p && p.id === phoneProject.id) { await startPlayer(p, file, key); return; } // already linked
+  if (!p) {
+    p = newProject(await idForKey(key), key, file.name, file.size);
+    p.files.push({ key, name: file.name, size: file.size, device: 'pc', offsetUs: 0, updatedAt: Date.now() });
+    await Store.saveProject(p);
+  }
+  await startPlayer(p, file, key);
+  if (player) await player.goTo(Math.min(player.engine.totalFrames - 1, Math.round(player.fps * 60))); // a frame with picture for lining up
+  if (player) openLinkDialog(player, phoneFile);
 }
 
 async function openProject(p) {
-  for (const k of projectKeys(p)) {
+  // the PC (high-res) copies first, newest link first, then the phone file
+  const pcKeys = (p.files || []).filter(f => f.device === 'pc').sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(f => f.key);
+  const keys = [...new Set([...pcKeys, ...projectKeys(p)])];
+  for (const k of keys) {
     const h = await Store.handle(k);
     if (h) {
       try { const f = await fileOf(h); if (f && keyFor(f.name, f.size) === k) { startPlayer(p, f, k); return; } } catch (e) { console.warn(e); }

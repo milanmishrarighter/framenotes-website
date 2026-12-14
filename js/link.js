@@ -59,17 +59,17 @@ export async function linkProjects(C, P, pc, dUs) {
 }
 
 /** The dialog behind the "Link phone file" button of the player. */
-export async function openLinkDialog(player) {
+export async function openLinkDialog(player, presetPhoneFile = null) {
   const C = player.p;
   const linkedTo = C.key !== player.fileKey ? C : null;
-  const go = await dialog({
+  const go = presetPhoneFile ? 'pick' : await dialog({
     title: 'Link the phone version',
     body: `<p>Choose the phone's copy of this movie (the file you watch in the app – copy it to this PC). The site finds its notes, you line up the two files frame by frame, and from then on both files share one set of notes.</p>
       ${linkedTo ? `<p class="muted">This file is already linked to <b>${esc(linkedTo.displayName)}</b> (offset ${((-(fileEntry(C, player.fileKey) || {}).offsetUs || 0) / 1e6).toFixed(3)} s). Choose the phone file again to re-align.</p>` : ''}`,
     buttons: [{ label: 'Cancel', value: null }, { label: 'Choose the phone file…', value: 'pick', cls: 'primary' }],
   });
   if (go !== 'pick') return;
-  const file = await pickFile();
+  const file = presetPhoneFile || await pickFile();
   if (!file) return;
   const phoneKey = keyFor(file.name, file.size);
   if (phoneKey === player.fileKey) { flash('That is this same file', 2500); return; }
