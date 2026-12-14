@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrameNotes</title>
+<meta name="description" content="Frame-by-frame movie notes, synced with the FrameNotes Android app.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='6' width='26' height='20' rx='3' fill='%2340C4FF'/%3E%3Crect x='7' y='10' width='4' height='4' fill='%23111'/%3E%3Crect x='14' y='10' width='4' height='4' fill='%23111'/%3E%3Crect x='21' y='10' width='4' height='4' fill='%23111'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ===================================================== library -->
+  <section id="library" class="view">
+    <header class="libhead">
+      <div class="brand">FrameNotes</div>
+      <div class="spacer"></div>
+      <button class="syncpill" id="libSync" title="Sync with GitHub">Sync off</button>
+      <button class="iconbtn" id="libSettings" title="Settings">⚙</button>
+    </header>
+    <div class="libbody">
+      <div id="drop" class="drop">
+        <div class="droptitle">Open a video file</div>
+        <div class="dropsub">Click to choose, or drop a file here. MKV, MP4, MOV, WebM – H.264, HEVC, AV1, VP9. The file stays on this PC.</div>
+      </div>
+      <div id="browserWarn" class="warn hidden"></div>
+      <h2 class="libh">Movies <span id="libCount" class="muted"></span></h2>
+      <div id="projects" class="projects"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================== player -->
+  <section id="player" class="view hidden">
+    <header class="topbar">
+      <button class="iconbtn" id="back" title="Library (Esc)">←</button>
+      <div class="title" id="title"></div>
+      <button class="tc" id="timecode" title="Go to frame / time (G)">00:00:00:00</button>
+      <button class="chip" id="frameInfo" title="Frame rate">F 0</button>
+      <div class="spacer"></div>
+      <button class="chip" id="linkBtn" title="Link the phone version of this movie">📱 Link phone file</button>
+      <button class="syncpill" id="sync" title="Sync now">Sync off</button>
+      <button class="iconbtn" id="panelBtn" title="Notes panel (P)">☰</button>
+    </header>
+    <div class="main">
+      <div class="stagewrap" id="stagewrap">
+        <canvas id="video"></canvas>
+        <canvas id="overlay"></canvas>
+        <div id="loading" class="loading hidden"><div class="spinner"></div><div id="loadingText">Opening…</div></div>
+        <div id="flash" class="flash hidden"></div>
+        <div id="zoomChip" class="zoomchip hidden" title="Reset zoom (0)">1.0×</div>
+        <div id="quick" class="quick hidden">
+          <div class="quickhead" id="quickTitle"></div>
+          <textarea id="quickText" rows="3" placeholder="Note… (Enter saves, Shift+Enter new line, Esc cancels)"></textarea>
+          <div class="quickrow"><div class="colors" id="quickColors"></div><div class="spacer"></div>
+            <button id="quickCancel">Cancel</button><button id="quickSave" class="primary">Save</button></div>
+        </div>
+      </div>
+      <aside class="panel" id="panel">
+        <div class="panelhead">
+          <input id="search" placeholder="Search notes" />
+          <label class="muted small"><input type="checkbox" id="hereOnly"> here</label>
+        </div>
+        <div id="notes" class="notes"></div>
+        <div id="editor" class="editor hidden">
+          <div class="edhead"><span id="edTime"></span><div class="spacer"></div><button id="edClose" class="iconbtn small">✕</button></div>
+          <textarea id="edText" rows="5"></textarea>
+          <div class="colors" id="edColors"></div>
+          <div class="edrow">
+            <button id="edSetStart" title="Start at the current frame">Start = here</button>
+            <button id="edSetEnd" title="End at the current frame">End = here</button>
+            <button id="edZoom" title="Remember the current zoom with this note">Save zoom</button>
+          </div>
+          <div class="edrow"><button id="edDraw">✏ Draw on it</button><div class="spacer"></div><button id="edDelete" class="danger">Delete</button></div>
+        </div>
+      </aside>
+    </div>
+    <div class="timelinewrap"><canvas id="timeline"></canvas></div>
+    <footer class="controls">
+      <button id="bSkipBack" title="Back 1 s (Shift+←)">⏪</button>
+      <button id="bStepBack" title="Previous frame (←, hold to rewind)">⏴</button>
+      <button id="bPlay" class="play" title="Play / pause (Space)">▶</button>
+      <button id="bStepFwd" title="Next frame (→, hold to scan)">⏵</button>
+      <button id="bSkipFwd" title="Forward 1 s (Shift+→)">⏩</button>
+      <button id="bSpeed" class="chip" title="Speed ([ and ])">1×</button>
+      <span class="sep"></span>
+      <button id="bIn" title="Mark IN (I)">IN</button>
+      <button id="bOut" title="Mark OUT (O)">OUT</button>
+      <button id="bNote" class="primary" title="Note (N or double-click)">＋ Note</button>
+      <div class="colors" id="toolColors"></div>
+      <span class="sep"></span>
+      <button id="bDraw" title="Draw (D)">✏</button>
+      <div id="tools" class="tools hidden">
+        <button data-tool="ARROW" title="Arrow">➚</button>
+        <button data-tool="DOT" title="Dot">●</button>
+        <button data-tool="RECT" title="Box">▭</button>
+        <button data-tool="ELLIPSE" title="Circle">◯</button>
+        <button data-tool="FREEHAND" title="Pen">〰</button>
+        <button data-tool="TEXT" title="Text">T</button>
+        <button id="bUndo" title="Undo drawing (Ctrl+Z)">↶</button>
+      </div>
+      <div class="spacer"></div>
+      <button id="bSubs" class="chip" title="Subtitles">CC</button>
+      <button id="bAudio" class="chip" title="Audio track">♪</button>
+      <input id="volume" type="range" min="0" max="1" step="0.05" value="1" title="Volume (M mutes)">
+      <button id="bHelp" class="iconbtn" title="Keyboard shortcuts (?)">?</button>
+    </footer>
+  </section>
+
+  <!-- ===================================================== dialogs -->
+  <dialog id="dlg"><form method="dialog" id="dlgForm"><div id="dlgBody"></div><div class="dlgbtns" id="dlgBtns"></div></form></dialog>
+</div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

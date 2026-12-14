@@ -1,0 +1,804 @@
+// The player screen: video stage (zoom/pan), frame-exact controls, keyboard, timeline, notes,
+// quick note, IN/OUT ranges, colours, drawings, subtitles.
+import { Media } from './source.js';
+import { FrameEngine } from './engine.js';
+import { AudioPlayer } from './audio.js';
+import { Subtitles, drawSubtitles, subLabel, subKind } from './subs.js';
+import { Store, Settings } from './store.js';
+import { sync } from './sync.js';
+import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge } from './model.js';
+import { dialog, choose, prompt, flash, esc } from './ui.js';
+import { openLinkDialog } from './link.js';
+
+const $ = id => document.getElementById(id);
+const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+
+export class Player {
+  constructor(project, file, fileKey, onClose) {
+    this.p = project;
+    this.file = file;
+    this.fileKey = fileKey;
+    this.onClose = onClose;
+    this.cur = 0;            // frame on screen (this file's frames)
+    this.wantFrame = -1;     // frame being moved to
+    this.inMark = null; this.outMark = null;
+    this.selId = null;
+    this.toolColor = PALETTE[0];
+    this.drawMode = false; this.tool = 'ARROW'; this.drawNoteId = null;
+    this.view = { scale: 1, cx: 0.5, cy: 0.5 };
+    this.dpr = window.devicePixelRatio || 1;
+    this.sub = { text: null, img: null };
+    this.speed = 1;
+    this.dirty = true;
+    this.closed = false;
+    this.handlers = [];
+  }
+
+  get off() { const f = fileEntry(this.p, this.fileKey); return f ? (f.offsetUs || 0) : 0; }
+  get fps() { return this.engine ? this.engine.fps : 24; }
+  get playing() { return this.engine && this.engine.playing; }
+  log(s) { console.log(s); (this.logLines = this.logLines || []).push(new Date().toISOString().slice(11, 19) + ' ' + s); }
+
+  // note times (project timeline) <-> this file's frames
+  noteStart(n) { return FM.usToFrame(n.startUs + this.off, this.fps); }
+  noteEnd(n) { return Math.max(this.noteStart(n), FM.usToFrame(n.endUs + this.off, this.fps)); }
+  frameUs(f) { return FM.frameToUs(f, this.fps) - this.off; }
+
+  async open() {
+    this._bindUi();
+    this._loading('Opening ' + this.file.name + '…');
+    try {
+      this.media = await Media.open(this.file);
+    } catch (e) {
+      this._loading(null);
+      await dialog({ title: 'Can\'t play this file', body: esc(e.message), buttons: [{ label: 'Back', value: 'ok' }] });
+      this.close();
+      return;
+    }
+    const m = this.media;
+    const fpsOverride = await Store.get('fps:' + this.fileKey);
+    if (fpsOverride) m.fps = fpsOverride;
+    const budget = (Settings.cacheMB || Math.min(4096, (navigator.deviceMemory || 8) * 300)) * 1048576;
+    this.engine = new FrameEngine(m, { budgetBytes: budget, log: s => this.log(s), onShown: f => this._shown(f) });
+    this.engine.onEnded = () => this.pause();
+    this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
+    this.audio = new AudioPlayer(m, s => this.log(s));
+    this.audio.warmUp();
+    this.subs = new Subtitles(m, this.fileKey, s => this.log(s), () => { this.subMs = -1; this._updateSub(); });
+    this.subs.restore();
+    this.p.videoWidth = this.p.videoWidth || m.displayWidth;
+    this.p.videoHeight = this.p.videoHeight || m.displayHeight;
+    if (!this.p.durationMs) this.p.durationMs = Math.round(m.durationUs / 1000);
+    this.log(`open ${this.file.name}: ${m.kind} ${m.decoderConfig.codec} ${m.width}x${m.height} ${FM.fpsLabel(m.fps)} fps, audio: ${m.audioTracks.map(a => a.label).join(', ') || 'none'}, subtitles: ${m.subtitleTracks.length}`);
+    const saved = await Store.get('pos:' + this.fileKey);
+    const start = Math.min(saved || 0, this.engine.totalFrames - 1);
+    this.p.lastOpenedAt = Date.now();
+    this._save();
+    this._resize();
+    await this.engine.show(start);
+    this._loading(null);
+    this._renderNotes();
+    this._saveThumb();
+  }
+
+  // ------------------------------------------------------------------ frames
+
+  _shown(f) {
+    this.cur = f;
+    if (this.wantFrame === f) this.wantFrame = -1;
+    this.dirty = true;
+    this._updateTime();
+    this._updateSub();
+    const now = performance.now();
+    if (!this.playing || now - (this._lastListUpd || 0) > 250) { this._lastListUpd = now; this._markActive(); }
+    if (now - (this._lastPosSave || 0) > 2000) { this._lastPosSave = now; Store.set('pos:' + this.fileKey, f); }
+    this._draw();
+  }
+
+  async goTo(f) {
+    if (!this.engine) return;
+    f = this.engine.clamp(f);
+    this.wantFrame = f;
+    if (this.playing) { this.engine.show(f); this._restartAudio(f); return; }
+    await this.engine.show(f);
+  }
+
+  step(d) {
+    if (this.playing) this.pause();
+    if (this.engine.scanning) this.engine.stopScan();
+    const base = this.wantFrame >= 0 ? this.wantFrame : this.cur;
+    this.goTo(base + d);
+  }
+
+  togglePlay() { this.playing ? this.pause() : this.play(); }
+
+  play() {
+    if (!this.engine || this.playing) return;
+    if (this.engine.scanning) this.engine.stopScan();
+    if (this.cur >= this.engine.totalFrames - 2) { this.engine.showNow(0) || this.engine.show(0); }
+    const useAudio = this.audio.available && this.speed === 1;
+    this.engine.rate = this.speed;
+    this.engine.play(useAudio ? () => this.audio.clock() : null);
+    if (useAudio) this._restartAudio(this.engine.shown);
+    $('bPlay').textContent = '❚❚';
+  }
+
+  _restartAudio(f) {
+    if (!(this.audio.available && this.speed === 1)) return;
+    const startedAt = performance.now();
+    this.audio.play(this.engine.usOf(Math.max(0, f)), 1, () => this.engine.usOf(f) + (performance.now() - startedAt) * 1000);
+  }
+
+  pause() {
+    if (!this.engine) return;
+    this.audio.stop();
+    this.engine.pause();
+    $('bPlay').textContent = '▶';
+    this._markActive();
+    Store.set('pos:' + this.fileKey, this.cur);
+  }
+
+  startHold(dir) {
+    if (this.playing) this.pause();
+    this.holding = true;
+    this.engine.startScan(dir > 0, this.speed);
+  }
+  stopHold() {
+    if (!this.holding) return;
+    this.holding = false;
+    const f = this.engine.stopScan();
+    if (f >= 0) this.goTo(f);
+  }
+
+  // ------------------------------------------------------------------ view / zoom
+
+  _resize() {
+    const w = $('stagewrap');
+    this.dpr = window.devicePixelRatio || 1;
+    for (const c of [$('video'), $('overlay')]) { c.width = Math.round(w.clientWidth * this.dpr); c.height = Math.round(w.clientHeight * this.dpr); }
+    const t = $('timeline'); t.width = Math.round(t.clientWidth * this.dpr); t.height = Math.round(t.clientHeight * this.dpr);
+    this.dirty = true; this._draw(); this._drawTimeline();
+  }
+
+  /** Where the whole picture is with no zoom (canvas pixels). */
+  baseRect() {
+    const c = $('video'), m = this.media;
+    const vw = (m && m.displayWidth) || 16, vh = (m && m.displayHeight) || 9;
+    const f = Math.min(c.width / vw, c.height / vh);
+    const w = vw * f, h = vh * f;
+    return { x: (c.width - w) / 2, y: (c.height - h) / 2, w, h };
+  }
+  picRect() {
+    const b = this.baseRect(), c = $('video');
+    const w = b.w * this.view.scale, h = b.h * this.view.scale;
+    return { x: c.width / 2 - this.view.cx * w, y: c.height / 2 - this.view.cy * h, w, h };
+  }
+  toPic(cx, cy) { const r = this.picRect(); return [(cx * this.dpr - r.x) / r.w, (cy * this.dpr - r.y) / r.h]; }
+
+  setView(v) {
+    const s = Math.max(1, Math.min(64, v.scale));
+    let { cx, cy } = v;
+    // keep the picture covering the stage where it can
+    const b = this.baseRect(), c = $('video');
+    const w = b.w * s, h = b.h * s;
+    const hx = Math.min(0.5, c.width / 2 / w), hy = Math.min(0.5, c.height / 2 / h);
+    cx = s === 1 ? 0.5 : Math.max(hx, Math.min(1 - hx, cx));
+    cy = s === 1 ? 0.5 : Math.max(hy, Math.min(1 - hy, cy));
+    this.view = { scale: s, cx, cy };
+    $('zoomChip').classList.toggle('hidden', s <= 1.001);
+    $('zoomChip').textContent = s.toFixed(s < 10 ? 1 : 0) + '×';
+    $('stagewrap').classList.toggle('zoomed', s > 1.001);
+    this.dirty = true; this._draw();
+  }
+
+  zoomAt(factor, sx, sy) {
+    const [u, v] = this.toPic(sx, sy);
+    const s = Math.max(1, Math.min(64, this.view.scale * factor));
+    const c = $('video'), b = this.baseRect();
+    // keep the point under the cursor in place
+    const w = b.w * s, h = b.h * s;
+    const cx = u - (sx * this.dpr - c.width / 2) / w;
+    const cy = v - (sy * this.dpr - c.height / 2) / h;
+    this.setView({ scale: s, cx, cy });
+  }
+
+  // ------------------------------------------------------------------ drawing the stage
+
+  _draw() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      const c = $('video'), ctx = c.getContext('2d');
+      const bmp = this.engine && this.engine.bitmap;
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height);
+      if (bmp) {
+        const r = this.picRect();
+        ctx.imageSmoothingEnabled = this.view.scale < 4;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bmp, r.x, r.y, r.w, r.h);
+      }
+      this._drawOverlay();
+      this._drawTimeline();
+    });
+  }
+
+  activeNotes() { return this.p.notes.filter(n => this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n)); }
+
+  _drawOverlay() {
+    const c = $('overlay'), ctx = c.getContext('2d'), d = this.dpr;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const r = this.picRect();
+    const active = this.activeNotes();
+    if (this.p.showDrawings !== false) for (const n of active) for (const s of n.shapes) this._shape(ctx, s, r);
+    if (this.drawing) this._shape(ctx, this.drawing, r);
+    // captions of the notes on this frame
+    if (this.p.showCaptions !== false && active.length && !this.drawMode) {
+      ctx.font = `${13 * d}px system-ui, sans-serif`;
+      let y = 10 * d;
+      for (const n of active.slice(0, 6)) {
+        const t = noteTitle(n) || (n.shapes.length ? '(drawing)' : '(note)');
+        const text = t.length > 80 ? t.slice(0, 79) + '…' : t;
+        const w = ctx.measureText(text).width + 18 * d;
+        ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(10 * d, y, w, 22 * d);
+        ctx.fillStyle = css(n.color); ctx.fillRect(10 * d, y, 4 * d, 22 * d);
+        ctx.fillStyle = '#fff'; ctx.fillText(text, 20 * d, y + 15 * d);
+        y += 26 * d;
+      }
+    }
+    if (this.inMark != null || this.outMark != null) {
+      ctx.font = `600 ${12 * d}px system-ui, sans-serif`;
+      const t = [this.inMark != null ? 'IN ' + FM.timecode(this.inMark, this.fps) : '', this.outMark != null ? 'OUT ' + FM.timecode(this.outMark, this.fps) : ''].filter(Boolean).join('   ');
+      const w = ctx.measureText(t).width + 16 * d;
+      ctx.fillStyle = 'rgba(58,50,21,.9)'; ctx.fillRect(c.width - w - 10 * d, c.height - 30 * d, w, 22 * d);
+      ctx.fillStyle = '#ffd740'; ctx.fillText(t, c.width - w - 2 * d, c.height - 15 * d);
+    }
+    drawSubtitles(ctx, this._subRect(), this.sub, d, c.height);
+  }
+
+  _subRect() { return this.baseRect(); }
+
+  _shape(ctx, s, r) {
+    const d = this.dpr, P = (i) => [r.x + s.points[i] * r.w, r.y + s.points[i + 1] * r.h];
+    const lw = Math.max(2 * d, Math.min(6 * d, r.w * 0.0025));
+    ctx.save();
+    ctx.strokeStyle = ctx.fillStyle = css(s.color);
+    ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 3 * d;
+    const pts = s.points;
+    if (s.type === 'ARROW' && pts.length >= 4) {
+      const [x1, y1] = P(0), [x2, y2] = P(2);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      const a = Math.atan2(y2 - y1, x2 - x1), hl = lw * 5;
+      ctx.beginPath(); ctx.moveTo(x2, y2); ctx.lineTo(x2 - hl * Math.cos(a - 0.45), y2 - hl * Math.sin(a - 0.45)); ctx.lineTo(x2 - hl * Math.cos(a + 0.45), y2 - hl * Math.sin(a + 0.45)); ctx.closePath(); ctx.fill();
+    } else if (s.type === 'DOT' && pts.length >= 2) {
+      const [x, y] = P(0); ctx.beginPath(); ctx.arc(x, y, lw * 2.6, 0, Math.PI * 2); ctx.fill();
+    } else if ((s.type === 'RECT' || s.type === 'ELLIPSE') && pts.length >= 4) {
+      const [x1, y1] = P(0), [x2, y2] = P(2);
+      ctx.beginPath();
+      if (s.type === 'RECT') ctx.rect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
+      else ctx.ellipse((x1 + x2) / 2, (y1 + y2) / 2, Math.abs(x2 - x1) / 2, Math.abs(y2 - y1) / 2, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (s.type === 'FREEHAND' && pts.length >= 4) {
+      ctx.beginPath(); const [x0, y0] = P(0); ctx.moveTo(x0, y0);
+      for (let i = 2; i + 1 < pts.length; i += 2) { const [x, y] = P(i); ctx.lineTo(x, y); }
+      ctx.stroke();
+    } else if (s.type === 'TEXT' && pts.length >= 2) {
+      const [x, y] = P(0);
+      ctx.shadowBlur = 0;
+      ctx.font = `600 ${Math.max(14 * d, r.w * 0.018)}px system-ui, sans-serif`;
+      const w = ctx.measureText(s.text || '').width;
+      ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(x - 4 * d, y - 18 * d, w + 8 * d, 24 * d);
+      ctx.fillStyle = css(s.color); ctx.fillText(s.text || '', x, y);
+    }
+    ctx.restore();
+  }
+
+  async _updateSub() {
+    if (!this.subs) return;
+    const ms = Math.round(FM.frameToUs(this.cur, this.fps) / 1000);
+    if (ms === this.subMs) return;
+    this.subMs = ms;
+    const s = await this.subs.at(ms);
+    if (s.text !== this.sub.text || s.img !== this.sub.img) { this.sub = s; this.dirty = true; this._draw(); }
+  }
+
+  // ------------------------------------------------------------------ timeline
+
+  _drawTimeline() {
+    const c = $('timeline'), ctx = c.getContext('2d'), d = this.dpr;
+    if (!c.width || !this.engine) return;
+    const W = c.width, H = c.height, total = Math.max(1, this.engine.totalFrames), pad = 10 * d;
+    const X = f => pad + (W - 2 * pad) * f / total;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#23272d'; ctx.fillRect(pad, H * 0.55, W - 2 * pad, 6 * d);
+    // cached frames (where stepping is instant)
+    ctx.fillStyle = 'rgba(64,196,255,.35)';
+    for (const f of this.engine.cache.keys()) ctx.fillRect(X(f), H * 0.55, Math.max(1, X(f + 1) - X(f)), 6 * d);
+    ctx.fillStyle = 'rgba(255,215,64,.25)';
+    if (this.inMark != null || this.outMark != null) { const a = this.inMark ?? this.cur, b = this.outMark ?? this.cur; ctx.fillRect(X(Math.min(a, b)), 0, Math.max(2, X(Math.max(a, b)) - X(Math.min(a, b))), H); }
+    for (const n of this.p.notes) {
+      const a = this.noteStart(n), b = this.noteEnd(n);
+      ctx.fillStyle = css(n.color);
+      if (b > a) ctx.fillRect(X(a), H * 0.18, Math.max(2 * d, X(b) - X(a)), 7 * d);
+      else { ctx.beginPath(); ctx.arc(X(a), H * 0.3, (n.id === this.selId ? 5 : 3.5) * d, 0, Math.PI * 2); ctx.fill(); }
+    }
+    const x = X(this.cur);
+    ctx.fillStyle = '#fff'; ctx.fillRect(x - d, 0, 2 * d, H);
+    if (this.hoverX != null) {
+      const f = this._timelineFrame(this.hoverX);
+      ctx.font = `${11 * d}px ui-monospace, monospace`;
+      const t = FM.timecode(f, this.fps), tw = ctx.measureText(t).width;
+      const hx = Math.min(W - tw - 6 * d, Math.max(2 * d, this.hoverX * d - tw / 2));
+      ctx.fillStyle = 'rgba(0,0,0,.8)'; ctx.fillRect(hx - 3 * d, H - 15 * d, tw + 6 * d, 14 * d);
+      ctx.fillStyle = '#ddd'; ctx.fillText(t, hx, H - 4 * d);
+    }
+  }
+
+  _timelineFrame(cssX) {
+    const c = $('timeline'), pad = 10 * this.dpr;
+    const f = (cssX * this.dpr - pad) / (c.width - 2 * pad);
+    return this.engine.clamp(Math.round(f * this.engine.totalFrames));
+  }
+
+  // ------------------------------------------------------------------ notes
+
+  _save() {
+    clearTimeout(this._saveT);
+    this._saveT = setTimeout(() => this.flush(), 300);
+  }
+  async flush() {
+    clearTimeout(this._saveT);
+    await Store.saveProject(this.p);
+    sync.soon();
+  }
+  touch(n) { n.updatedAt = Date.now(); this.p.updatedAt = Date.now(); this._save(); this._renderNotes(); this.dirty = true; this._draw(); }
+
+  quickNote() {
+    if (this.playing) this.pause();
+    const a = this.inMark ?? this.cur, b = this.outMark ?? (this.inMark != null ? this.cur : a);
+    this.quickRange = [Math.min(a, b), Math.max(a, b)];
+    $('quickTitle').textContent = this.quickRange[1] > this.quickRange[0]
+      ? `Range ${FM.timecode(this.quickRange[0], this.fps)} → ${FM.timecode(this.quickRange[1], this.fps)}  (${this.quickRange[1] - this.quickRange[0] + 1} frames)`
+      : `Frame ${FM.timecode(this.quickRange[0], this.fps)}  ·  F ${this.quickRange[0]}`;
+    $('quickText').value = '';
+    this.quickColor = this.toolColor;
+    this._colors($('quickColors'), () => this.quickColor, c => { this.quickColor = c; });
+    $('quick').classList.remove('hidden');
+    setTimeout(() => $('quickText').focus(), 0);
+  }
+  saveQuick() {
+    if (!this.quickRange) return;
+    const [a, b] = this.quickRange;
+    const n = newNote(this.frameUs(a), this.frameUs(b), $('quickText').value.trim(), this.quickColor);
+    if (this.view.scale > 1.05) n.zoom = { ...this.view };
+    this.p.notes.push(n); sortNotes(this.p);
+    this.inMark = this.outMark = null;
+    this.closeQuick();
+    this.selId = n.id;
+    this.touch(n);
+    flash('Note saved');
+    return n;
+  }
+  closeQuick() { $('quick').classList.add('hidden'); this.quickRange = null; $('overlay').focus(); }
+
+  _colors(el, get, set) {
+    el.innerHTML = '';
+    for (const c of PALETTE) {
+      const s = document.createElement('div');
+      s.className = 'swatch' + (get() === c ? ' sel' : '');
+      s.style.background = css(c);
+      s.onclick = () => { set(c); this._colors(el, get, set); };
+      el.appendChild(s);
+    }
+  }
+
+  _renderNotes() {
+    const list = $('notes');
+    const q = $('search').value.trim().toLowerCase();
+    const here = $('hereOnly').checked;
+    const notes = this.p.notes.filter(n => (!q || (n.text || '').toLowerCase().includes(q)) && (!here || (this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n))));
+    list.innerHTML = '';
+    for (const n of notes) {
+      const row = document.createElement('div');
+      row.className = 'note' + (n.id === this.selId ? ' sel' : '');
+      row.dataset.id = n.id;
+      const a = this.noteStart(n), b = this.noteEnd(n);
+      const title = (n.text || '').trim();
+      row.innerHTML = `<div class="dot" style="background:${css(n.color)}"></div><div><div class="nt">${FM.timecode(a, this.fps)}${b > a ? ' → ' + FM.timecode(b, this.fps) : ''}${n.shapes.length ? ' · ✏' + n.shapes.length : ''}</div><div class="nx${title ? '' : ' empty'}">${title ? esc(title.length > 300 ? title.slice(0, 300) + '…' : title) : 'no text'}</div></div>`;
+      row.onclick = () => this.openNote(n);
+      list.appendChild(row);
+    }
+    if (!notes.length) list.innerHTML = `<div class="muted" style="padding:14px">${this.p.notes.length ? 'No matching notes' : 'No notes yet. Press N or double-click the picture to add one.'}</div>`;
+    this._markActive();
+    this._renderEditor();
+  }
+
+  _markActive() {
+    const ids = new Set(this.activeNotes().map(n => n.id));
+    for (const row of $('notes').children) row.classList && row.classList.toggle('active', ids.has(row.dataset.id));
+    if ($('hereOnly').checked && !this.playing) { const key = [...ids].join(); if (key !== this._hereKey) { this._hereKey = key; this._renderNotes(); } }
+  }
+
+  openNote(n) {
+    this.selId = n.id;
+    this.goTo(this.noteStart(n));
+    if (n.zoom && n.zoom.scale > 1) this.setView(n.zoom);
+    this._renderNotes();
+  }
+
+  _renderEditor() {
+    const n = this.p.notes.find(x => x.id === this.selId);
+    $('editor').classList.toggle('hidden', !n);
+    if (!n) return;
+    const a = this.noteStart(n), b = this.noteEnd(n);
+    $('edTime').textContent = FM.timecode(a, this.fps) + (b > a ? ' → ' + FM.timecode(b, this.fps) + `  (${b - a + 1} frames)` : '');
+    if (document.activeElement !== $('edText')) $('edText').value = n.text || '';
+    this._colors($('edColors'), () => n.color, c => { n.color = c; this.touch(n); });
+    $('edZoom').textContent = n.zoom ? 'Zoom saved ✓' : 'Save zoom';
+  }
+
+  deleteNote(n) {
+    this.p.notes = this.p.notes.filter(x => x !== n);
+    this.p.deletedNotes[n.id] = Date.now();
+    if (this.selId === n.id) this.selId = null;
+    this.p.updatedAt = Date.now();
+    this._save(); this._renderNotes(); this.dirty = true; this._draw();
+  }
+
+  // drawings: on the selected note if it is on this frame, otherwise on a new note here
+  _drawTarget() {
+    let n = this.p.notes.find(x => x.id === this.drawNoteId);
+    if (n && this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n)) return n;
+    n = this.p.notes.find(x => x.id === this.selId);
+    if (n && this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n)) { this.drawNoteId = n.id; return n; }
+    n = newNote(this.frameUs(this.cur), this.frameUs(this.cur), '', this.toolColor);
+    if (this.view.scale > 1.05) n.zoom = { ...this.view };
+    this.p.notes.push(n); sortNotes(this.p);
+    this.drawNoteId = this.selId = n.id;
+    return n;
+  }
+
+  setDrawMode(on) {
+    this.drawMode = on;
+    if (on && this.playing) this.pause();
+    $('tools').classList.toggle('hidden', !on);
+    $('bDraw').classList.toggle('on', on);
+    $('stagewrap').classList.toggle('drawing', on);
+    for (const b of $('tools').querySelectorAll('[data-tool]')) b.classList.toggle('on', b.dataset.tool === this.tool);
+    if (!on) this.drawNoteId = null;
+    this.dirty = true; this._draw();
+  }
+
+  // ------------------------------------------------------------------ UI wiring
+
+  _on(el, ev, fn, opt) { el.addEventListener(ev, fn, opt); this.handlers.push([el, ev, fn, opt]); }
+
+  _bindUi() {
+    $('title').textContent = this.p.displayName + (this.file.name !== this.p.displayName ? '  ·  ' + this.file.name : '');
+    $('player').classList.remove('hidden');
+    $('library').classList.add('hidden');
+    this._updateLinkBtn();
+    this._on(window, 'resize', () => this._resize());
+    this._on($('back'), 'click', () => this.close());
+    this._on($('bPlay'), 'click', () => this.togglePlay());
+    this._on($('bSkipBack'), 'click', () => this.step(-Math.round(this.fps)));
+    this._on($('bSkipFwd'), 'click', () => this.step(Math.round(this.fps)));
+    for (const [id, dir] of [['bStepBack', -1], ['bStepFwd', 1]]) {
+      const el = $(id);
+      let t = null, held = false;
+      this._on(el, 'pointerdown', e => { e.preventDefault(); held = false; t = setTimeout(() => { held = true; this.startHold(dir); }, 300); });
+      const up = () => { clearTimeout(t); if (held) this.stopHold(); else if (t) this.step(dir); t = null; };
+      this._on(el, 'pointerup', up);
+      this._on(el, 'pointerleave', () => { if (held) { clearTimeout(t); t = null; this.stopHold(); } });
+    }
+    this._on($('bSpeed'), 'click', () => this.cycleSpeed(1));
+    this._on($('bIn'), 'click', () => this.markIn());
+    this._on($('bOut'), 'click', () => this.markOut());
+    this._on($('bNote'), 'click', () => this.quickNote());
+    this._on($('quickSave'), 'click', () => this.saveQuick());
+    this._on($('quickCancel'), 'click', () => this.closeQuick());
+    this._on($('quickText'), 'keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); this.saveQuick(); }
+      if (e.key === 'Escape') this.closeQuick();
+    });
+    this._colors($('toolColors'), () => this.toolColor, c => { this.toolColor = c; });
+    this._on($('bDraw'), 'click', () => this.setDrawMode(!this.drawMode));
+    for (const b of $('tools').querySelectorAll('[data-tool]')) this._on(b, 'click', () => { this.tool = b.dataset.tool; this.setDrawMode(true); });
+    this._on($('bUndo'), 'click', () => this.undoShape());
+    this._on($('panelBtn'), 'click', () => { $('panel').classList.toggle('hidden'); setTimeout(() => this._resize(), 0); });
+    this._on($('search'), 'input', () => this._renderNotes());
+    this._on($('hereOnly'), 'change', () => this._renderNotes());
+    this._on($('edText'), 'input', () => { const n = this.p.notes.find(x => x.id === this.selId); if (n) { n.text = $('edText').value; n.updatedAt = Date.now(); this.p.updatedAt = Date.now(); this._save(); clearTimeout(this._listT); this._listT = setTimeout(() => this._renderNotes(), 400); this.dirty = true; this._draw(); } });
+    this._on($('edText'), 'keydown', e => e.stopPropagation());
+    this._on($('search'), 'keydown', e => e.stopPropagation());
+    this._on($('edClose'), 'click', () => { this.selId = null; this._renderNotes(); });
+    this._on($('edSetStart'), 'click', () => { const n = this._sel(); if (n) { n.startUs = this.frameUs(this.cur); if (n.endUs < n.startUs) n.endUs = n.startUs; this.touch(n); } });
+    this._on($('edSetEnd'), 'click', () => { const n = this._sel(); if (n) { const u = this.frameUs(this.cur); if (u < n.startUs) { n.endUs = n.startUs; n.startUs = u; } else n.endUs = u; this.touch(n); } });
+    this._on($('edZoom'), 'click', () => { const n = this._sel(); if (n) { n.zoom = this.view.scale > 1.05 ? { ...this.view } : null; this.touch(n); } });
+    this._on($('edDraw'), 'click', () => { const n = this._sel(); if (n) { this.goTo(this.noteStart(n)); this.drawNoteId = n.id; this.setDrawMode(true); } });
+    this._on($('edDelete'), 'click', async () => { const n = this._sel(); if (n && await dialog({ title: 'Delete this note?', body: esc(noteTitle(n) || '(no text)'), buttons: [{ label: 'Cancel', value: 'no' }, { label: 'Delete', value: 'yes', cls: 'danger' }] }) === 'yes') this.deleteNote(n); });
+    this._on($('timecode'), 'click', () => this.goToDialog());
+    this._on($('frameInfo'), 'click', () => this.fpsDialog());
+    this._on($('zoomChip'), 'click', () => this.setView({ scale: 1, cx: 0.5, cy: 0.5 }));
+    this._on($('bSubs'), 'click', () => this.subsDialog());
+    this._on($('bAudio'), 'click', () => this.audioDialog());
+    this._on($('volume'), 'input', () => this.audio && this.audio.setVolume(+$('volume').value));
+    this._on($('bHelp'), 'click', () => this.help());
+    this._on($('linkBtn'), 'click', () => openLinkDialog(this));
+    this._on($('sync'), 'click', () => { this.flush().then(() => sync.run()); });
+    this._bindStage();
+    this._bindTimeline();
+    this._bindKeys();
+  }
+
+  _sel() { return this.p.notes.find(x => x.id === this.selId); }
+
+  _updateLinkBtn() {
+    const linked = (this.p.files || []).some(f => f.key === this.fileKey) && this.p.key !== this.fileKey;
+    $('linkBtn').textContent = linked ? '📱 Linked to phone file' : '📱 Link phone file';
+    $('linkBtn').classList.toggle('on', linked);
+  }
+
+  markIn() { this.inMark = this.cur; if (this.outMark != null && this.outMark < this.inMark) this.outMark = null; flash('IN ' + FM.timecode(this.cur, this.fps)); this.dirty = true; this._draw(); }
+  markOut() { this.outMark = this.cur; if (this.inMark != null && this.inMark > this.outMark) { const t = this.inMark; this.inMark = this.outMark; this.outMark = t; } flash('OUT ' + FM.timecode(this.cur, this.fps)); this.dirty = true; this._draw(); }
+
+  cycleSpeed(d) {
+    const i = Math.max(0, Math.min(SPEEDS.length - 1, SPEEDS.indexOf(this.speed) + d));
+    this.speed = SPEEDS[i];
+    $('bSpeed').textContent = this.speed + '×';
+    if (this.playing) { this.pause(); this.play(); }
+    if (this.speed !== 1) flash(`${this.speed}× (sound plays at 1× only)`);
+  }
+
+  undoShape() {
+    const n = this.p.notes.find(x => x.id === this.drawNoteId) || this._sel();
+    if (n && n.shapes.length) { n.shapes.pop(); this.touch(n); }
+  }
+
+  _bindStage() {
+    const ov = $('overlay');
+    ov.tabIndex = 0;
+    this._on(ov, 'wheel', e => { e.preventDefault(); this.zoomAt(Math.pow(1.0018, -e.deltaY), e.offsetX, e.offsetY); }, { passive: false });
+    let down = null, clickT = null;
+    this._on(ov, 'pointerdown', e => {
+      ov.focus();
+      ov.setPointerCapture(e.pointerId);
+      down = { x: e.offsetX, y: e.offsetY, cx: this.view.cx, cy: this.view.cy, moved: false, button: e.button };
+      if (this.drawMode && e.button === 0) {
+        const [u, v] = this.toPic(e.offsetX, e.offsetY);
+        if (this.tool === 'TEXT') { down.text = true; return; }
+        this.drawing = { id: crypto.randomUUID().slice(0, 16), type: this.tool, points: this.tool === 'DOT' ? [u, v] : [u, v, u, v], color: this.toolColor, text: '' };
+        this.dirty = true; this._draw();
+      }
+    });
+    this._on(ov, 'pointermove', e => {
+      if (!down) return;
+      const dx = e.offsetX - down.x, dy = e.offsetY - down.y;
+      if (Math.abs(dx) + Math.abs(dy) > 4) down.moved = true;
+      if (this.drawing) {
+        const [u, v] = this.toPic(e.offsetX, e.offsetY);
+        if (this.drawing.type === 'FREEHAND') this.drawing.points.push(u, v);
+        else if (this.drawing.type !== 'DOT') { this.drawing.points[2] = u; this.drawing.points[3] = v; }
+        this.dirty = true; this._draw();
+      } else if (!this.drawMode && this.view.scale > 1 && down.moved) {
+        const r = this.picRect();
+        this.setView({ scale: this.view.scale, cx: down.cx - dx * this.dpr / r.w, cy: down.cy - dy * this.dpr / r.h });
+      }
+    });
+    this._on(ov, 'pointerup', async e => {
+      const d = down; down = null;
+      if (!d) return;
+      if (this.drawing) {
+        const s = this.drawing; this.drawing = null;
+        const big = s.type === 'DOT' || s.type === 'FREEHAND' || Math.hypot(s.points[2] - s.points[0], s.points[3] - s.points[1]) > 0.004;
+        if (big) { const n = this._drawTarget(); n.shapes.push(s); this.touch(n); }
+        this.dirty = true; this._draw();
+        return;
+      }
+      if (d.text) {
+        const [u, v] = this.toPic(e.offsetX, e.offsetY);
+        const t = await prompt('Text label', '');
+        if (t) { const n = this._drawTarget(); n.shapes.push({ id: crypto.randomUUID().slice(0, 16), type: 'TEXT', points: [u, v], color: this.toolColor, text: t }); this.touch(n); }
+        return;
+      }
+      if (d.moved || d.button !== 0 || this.drawMode) return;
+      clearTimeout(clickT);
+      clickT = setTimeout(() => this.togglePlay(), 220); // single click: play / pause (unless it becomes a double click)
+    });
+    this._on(ov, 'dblclick', e => { clearTimeout(clickT); if (!this.drawMode) this.quickNote(); });
+  }
+
+  _bindTimeline() {
+    const t = $('timeline');
+    let scrubbing = false, pending = false, last = -1;
+    const seek = async f => {
+      last = f;
+      if (pending) return;
+      pending = true;
+      while (true) { const target = last; await this.engine.showApprox(target); if (last === target) break; }
+      pending = false;
+    };
+    this._on(t, 'pointerdown', e => { if (!this.engine) return; t.setPointerCapture(e.pointerId); scrubbing = true; this._wasPlaying = this.playing; if (this.playing) this.pause(); seek(this._timelineFrame(e.offsetX)); });
+    this._on(t, 'pointermove', e => { this.hoverX = e.offsetX; this._drawTimeline(); if (scrubbing) seek(this._timelineFrame(e.offsetX)); });
+    this._on(t, 'pointerleave', () => { this.hoverX = null; this._drawTimeline(); });
+    this._on(t, 'pointerup', async e => {
+      if (!scrubbing) return;
+      scrubbing = false;
+      const f = this._timelineFrame(e.offsetX);
+      last = f;
+      while (pending) await new Promise(r => setTimeout(r, 10));
+      await this.goTo(f);
+      if (this._wasPlaying) this.play();
+    });
+  }
+
+  _bindKeys() {
+    let holdT = null, holdDir = 0, holding = false;
+    this._on(window, 'keydown', e => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || $('dlg').open) return;
+      const k = e.key;
+      if ((k === 'ArrowLeft' || k === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const dir = k === 'ArrowRight' ? 1 : -1;
+        if (e.repeat) { if (!holding && !holdT) holdT = setTimeout(() => { holding = true; this.startHold(dir); }, 150); return; }
+        holdDir = dir; holding = false; clearTimeout(holdT); holdT = null;
+        this.step(dir);
+        return;
+      }
+      const ctrl = e.ctrlKey || e.metaKey;
+      switch (true) {
+        case k === ' ' || k === 'k' || k === 'K': e.preventDefault(); this.togglePlay(); break;
+        case k === 'ArrowLeft' && e.shiftKey: e.preventDefault(); this.step(-Math.round(this.fps)); break;
+        case k === 'ArrowRight' && e.shiftKey: e.preventDefault(); this.step(Math.round(this.fps)); break;
+        case k === 'ArrowLeft' && ctrl: e.preventDefault(); this.step(-Math.round(this.fps * 10)); break;
+        case k === 'ArrowRight' && ctrl: e.preventDefault(); this.step(Math.round(this.fps * 10)); break;
+        case k === ',' : this.step(-1); break;
+        case k === '.' : this.step(1); break;
+        case k === 'ArrowUp': e.preventDefault(); this.jumpNote(-1); break;
+        case k === 'ArrowDown': e.preventDefault(); this.jumpNote(1); break;
+        case k === 'i' || k === 'I': this.markIn(); break;
+        case k === 'o' || k === 'O': this.markOut(); break;
+        case k === 'n' || k === 'N' || k === 'Enter': e.preventDefault(); this.quickNote(); break;
+        case k === 'd' || k === 'D': this.setDrawMode(!this.drawMode); break;
+        case k === 'z' && ctrl: e.preventDefault(); this.undoShape(); break;
+        case k === '0' || k === 'z' || k === 'Z': this.setView({ scale: 1, cx: 0.5, cy: 0.5 }); break;
+        case k === '+' || k === '=': { const c = $('overlay'); this.zoomAt(1.25, c.clientWidth / 2, c.clientHeight / 2); break; }
+        case k === '-': { const c = $('overlay'); this.zoomAt(0.8, c.clientWidth / 2, c.clientHeight / 2); break; }
+        case k === 'g' || k === 'G': e.preventDefault(); this.goToDialog(); break;
+        case k === '[': this.cycleSpeed(-1); break;
+        case k === ']': this.cycleSpeed(1); break;
+        case k === 'm' || k === 'M': { const v = +$('volume').value ? 0 : 1; $('volume').value = v; this.audio.setVolume(v); flash(v ? 'Sound on' : 'Muted'); break; }
+        case k === 'p' || k === 'P': $('panelBtn').click(); break;
+        case k === 'Home': this.goTo(0); break;
+        case k === 'End': this.goTo(this.engine.totalFrames - 1); break;
+        case k === 'Escape':
+          if (this.drawMode) this.setDrawMode(false);
+          else if (this.inMark != null || this.outMark != null) { this.inMark = this.outMark = null; this.dirty = true; this._draw(); }
+          else if (this.view.scale > 1) this.setView({ scale: 1, cx: 0.5, cy: 0.5 });
+          break;
+        case k === '?': this.help(); break;
+      }
+    });
+    this._on(window, 'keyup', e => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { clearTimeout(holdT); holdT = null; if (holding) { holding = false; this.stopHold(); } }
+    });
+    this._on(window, 'blur', () => { if (holding) { holding = false; this.stopHold(); } });
+  }
+
+  jumpNote(d) {
+    const notes = this.p.notes;
+    if (!notes.length) return;
+    let n;
+    if (d > 0) n = notes.find(x => this.noteStart(x) > this.cur) || notes[0];
+    else n = [...notes].reverse().find(x => this.noteStart(x) < this.cur) || notes[notes.length - 1];
+    this.openNote(n);
+  }
+
+  async goToDialog() {
+    const t = await prompt('Go to frame or time', FM.timecode(this.cur, this.fps), 'Frame (1234), relative (+10, -5), time (1:02:03), timecode (01:02:03:12) or seconds (75.5s)');
+    if (t == null) return;
+    const f = FM.parseGoTo(t, this.fps, this.cur);
+    if (f == null) flash('Didn\'t understand that'); else this.goTo(f);
+  }
+
+  async fpsDialog() {
+    const t = await prompt('Frame rate of this file', FM.fpsLabel(this.fps), `Detected from the file: ${FM.fpsLabel(this.media.fps)} fps. Notes are stored by time, so they stay put.`);
+    if (t == null) return;
+    const v = parseFloat(t.replace(',', '.'));
+    if (!(v > 1 && v < 500)) { flash('Not a frame rate'); return; }
+    const us = FM.frameToUs(this.cur, this.fps);
+    await Store.set('fps:' + this.fileKey, v);
+    this.engine.setFps(v);
+    this.goTo(FM.usToFrame(us, v));
+    this._renderNotes();
+  }
+
+  async audioDialog() {
+    const tracks = this.media.audioTracks;
+    if (!tracks.length) { flash('No audio in this file'); return; }
+    const v = await choose('Audio track', tracks.map(t => ({ label: t.label, value: t.id, sel: this.audio.track && this.audio.track.id === t.id })));
+    if (v == null) return;
+    const was = this.playing;
+    if (was) this.pause();
+    this.audio.select(v);
+    this.audio.warmUp();
+    if (was) this.play();
+  }
+
+  async subsDialog() {
+    const s = this.subs;
+    const items = [{ label: 'Off', value: 'off', sel: s.selected === 'off' }];
+    for (const t of s.tracks) items.push({ label: subLabel(t), value: 'track:' + t.number, sel: s.selected === 'track:' + t.number });
+    if (s.selected === 'file') items.push({ label: 'From file (loaded)', value: 'file', sel: true });
+    items.push({ label: 'Load subtitle file (.srt, .ass, .vtt)…', value: 'load' });
+    const v = await choose(s.tracks.length ? 'Subtitles' : 'Subtitles (none in this file)', items);
+    if (v == null || v === 'file') return;
+    if (v === 'off') { s.off(); return; }
+    if (v === 'load') {
+      const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.srt,.ass,.ssa,.vtt,.sub,text/*';
+      inp.onchange = async () => { try { const n = await s.loadFile(inp.files[0]); flash(`Subtitles loaded (${n})`); } catch (e) { flash(e.message, 4000); } };
+      inp.click();
+      return;
+    }
+    const t = s.tracks.find(x => 'track:' + x.number === v);
+    try {
+      flash('Loading subtitles…', 60000);
+      await s.select(t, false, p => flash(`Loading subtitles… ${Math.round(p * 100)}%`, 60000));
+      flash(s.cues.length ? 'Subtitles: ' + subLabel(t) : 'No subtitles found in that track', 2500);
+    } catch (e) { flash(e.message, 4000); }
+  }
+
+  help() {
+    const rows = [
+      ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
+      ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
+      ['N / Enter / double-click', 'New note'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
+    ];
+    dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
+      <p class="muted small">${this.logLines ? esc(this.logLines.slice(-12).join('\n')).replace(/\n/g, '<br>') : ''}</p>`, buttons: [{ label: 'Close', value: 'ok' }] });
+  }
+
+  _updateTime() {
+    $('timecode').textContent = FM.timecode(this.cur, this.fps);
+    $('frameInfo').textContent = `F ${this.cur} / ${Math.max(0, this.engine.totalFrames - 1)} · ${FM.fpsLabel(this.fps)} fps`;
+    if (this.selId && !this.playing) this._renderEditor();
+  }
+
+  _loading(text) {
+    $('loading').classList.toggle('hidden', !text);
+    if (text) $('loadingText').textContent = text;
+  }
+
+  async _saveThumb() {
+    try {
+      const b = this.engine.bitmap; if (!b) return;
+      const c = document.createElement('canvas'); c.width = 480; c.height = Math.round(480 * b.height / b.width);
+      c.getContext('2d').drawImage(b, 0, 0, c.width, c.height);
+      await Store.set('thumb:' + this.p.id, c.toDataURL('image/jpeg', 0.7));
+    } catch (e) {}
+  }
+
+  /** The project changed elsewhere (sync): take in the other copy. */
+  async reload() {
+    const fresh = await Store.project(this.p.id);
+    if (!fresh) return;
+    if (fresh.mergedInto) return;
+    merge(this.p, fresh);
+    this._renderNotes(); this._updateLinkBtn(); this.dirty = true; this._draw();
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.engine) { Store.set('pos:' + this.fileKey, this.cur); await this.flush(); }
+    for (const [el, ev, fn, opt] of this.handlers) el.removeEventListener(ev, fn, opt);
+    if (this.audio) this.audio.close();
+    if (this.engine) this.engine.close();
+    $('quick').classList.add('hidden');
+    $('player').classList.add('hidden');
+    $('library').classList.remove('hidden');
+    this.onClose && this.onClose();
+  }
+}

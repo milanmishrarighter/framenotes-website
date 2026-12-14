@@ -1,0 +1,138 @@
+// Sync with the private GitHub notes repo: one JSON file per movie at projects/<id>.json.
+// No server of our own: the browser talks to GitHub's API with your token. Every change is a commit.
+import { Store, Settings } from './store.js';
+import { merge, syncable, normalize } from './model.js';
+
+const API = 'https://api.github.com';
+
+function b64encode(text) {
+  const bytes = new TextEncoder().encode(text);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function b64decode(b64) {
+  const s = atob(b64.replace(/\s/g, ''));
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+async function gh(path, opts = {}) {
+  const token = Settings.token;
+  if (!token) throw new Error('No GitHub token');
+  const r = await fetch(API + path, {
+    ...opts,
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) },
+    cache: 'no-store',
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) { const t = await r.text(); const e = new Error(`GitHub ${r.status}: ${t.slice(0, 200)}`); e.status = r.status; throw e; }
+  return r.status === 204 ? {} : r.json();
+}
+
+const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16); };
+
+export class Sync extends EventTarget {
+  constructor() { super(); this.state = 'idle'; this.running = null; this.again = false; }
+
+  get enabled() { return !!Settings.token; }
+
+  _set(state, detail) { this.state = state; this.detail = detail || ''; this.dispatchEvent(new Event('change')); }
+
+  /** Sync everything now (coalesces overlapping calls). */
+  async run() {
+    if (!this.enabled) { this._set('off'); return; }
+    if (this.running) { this.again = true; return this.running; }
+    this.running = (async () => {
+      do {
+        this.again = false;
+        try { this._set('syncing'); const n = await this._syncAll(); this.lastOk = Date.now(); this._set('ok', n); }
+        catch (e) { console.warn(e); this._set('error', e.message); }
+      } while (this.again);
+      this.running = null;
+    })();
+    return this.running;
+  }
+
+  /** Sync soon after an edit. */
+  soon() { clearTimeout(this._t); this._t = setTimeout(() => this.run(), 4000); }
+
+  async _remoteList() {
+    const list = await gh(`/repos/${Settings.repo}/contents/projects`);
+    const m = new Map();
+    if (Array.isArray(list)) for (const f of list) if (f.name.endsWith('.json')) m.set(f.name.slice(0, -5), f.sha);
+    return m;
+  }
+
+  async _fetch(id) {
+    const r = await gh(`/repos/${Settings.repo}/contents/projects/${id}.json`);
+    if (!r) return null;
+    let text;
+    if (r.encoding === 'base64' && r.content) text = b64decode(r.content);
+    else { const blob = await gh(`/repos/${Settings.repo}/git/blobs/${r.sha}`); text = b64decode(blob.content); }
+    return { project: normalize(JSON.parse(text)), sha: r.sha };
+  }
+
+  async _put(p, sha) {
+    const body = { message: `${p.displayName || p.id}: ${p.notes.length} notes (website)`, content: b64encode(JSON.stringify(syncable(p), null, 1)) };
+    if (sha) body.sha = sha;
+    const r = await gh(`/repos/${Settings.repo}/contents/projects/${p.id}.json`, { method: 'PUT', body: JSON.stringify(body) });
+    return r.content.sha;
+  }
+
+  async _syncAll() {
+    const remote = await this._remoteList();
+    const local = new Map((await Store.allProjects()).map(p => [p.id, p]));
+    const ids = new Set([...remote.keys(), ...local.keys()]);
+    const meta = (await Store.get('syncmeta')) || {}; // id -> { sha, hash }
+    let changed = 0;
+    for (const id of ids) {
+      let L = local.get(id);
+      let sha = remote.get(id) || null;
+      const m = meta[id] || {};
+      if (sha && sha !== m.sha) {
+        const got = await this._fetch(id);
+        if (got) {
+          sha = got.sha;
+          if (got.project.mergedInto) {
+            // this movie was linked into another one: its notes live there now
+            if (L) { await Store.deleteProject(id); local.delete(id); changed++; }
+            meta[id] = { sha, hash: '' };
+            continue;
+          }
+          if (L) { if (merge(L, got.project)) changed++; }
+          else { L = got.project; local.set(id, L); changed++; }
+          await Store.saveProject(L);
+        }
+      }
+      if (!L) continue;
+      const h = hash(JSON.stringify(syncable(L)));
+      if (h !== m.hash || !sha) {
+        try { sha = await this._put(L, sha); }
+        catch (e) {
+          if (e.status === 409 || e.status === 422) { // changed meanwhile: merge their copy and try once more
+            const got = await this._fetch(id);
+            if (got) { merge(L, got.project); await Store.saveProject(L); sha = await this._put(L, got.sha); }
+          } else throw e;
+        }
+        meta[id] = { sha, hash: hash(JSON.stringify(syncable(L))) };
+      } else meta[id] = { sha, hash: h };
+    }
+    await Store.set('syncmeta', meta);
+    if (changed) this.dispatchEvent(new Event('updated'));
+    return changed;
+  }
+
+  /** Replaces a project on GitHub with a pointer to the one it was merged into. */
+  async markMerged(id, into) {
+    if (!this.enabled) return;
+    const list = await this._remoteList();
+    const sha = list.get(id);
+    if (!sha) return;
+    const body = { message: `merged into ${into}`, sha, content: b64encode(JSON.stringify({ format: 'framenotes-project', version: 1, id, mergedInto: into, notes: [] })) };
+    await gh(`/repos/${Settings.repo}/contents/projects/${id}.json`, { method: 'PUT', body: JSON.stringify(body) });
+  }
+}
+
+export const sync = new Sync();

@@ -1,0 +1,352 @@
+// The video engine, built like an editing app's viewer (same design as the Android app):
+// the browser's hardware decoder (WebCodecs) fills a frame cache around the current frame, in the
+// direction you are heading; what is on screen is always a cached frame, in every mode.
+
+const PAUSED = 'paused', PLAY = 'play', FWD = 'fwd', BACK = 'back';
+
+export class FrameEngine {
+  constructor(media, { budgetBytes, log, onShown }) {
+    this.m = media;
+    this.log = log || (() => {});
+    this.onShown = onShown || (() => {});
+    this.fps = media.fps;
+    this.firstPtsUs = media.firstPtsUs;
+    this.totalFrames = media.durationUs ? Math.max(1, Math.floor((media.durationUs - this.firstPtsUs) * this.fps / 1e6)) : Infinity;
+    this.frameBytes = media.width * media.height * 4;
+    this.maxFrames = Math.max(24, Math.min(600, Math.floor(budgetBytes / this.frameBytes)));
+    this.cache = new Map(); // frame -> ImageBitmap
+    this.holes = new Set();
+    this.failures = new Map();
+    this.mode = PAUSED;
+    this.focus = 0;
+    this.shown = -1;
+    this.urgent = -1;
+    this.urgentApprox = false;
+    this.gen = 0;
+    this.closed = false;
+    this.nextOut = -1;
+    this.cursor = null;
+    this.keyUs = -Infinity;
+    this.lastOut = -1;
+    this.job = null;
+    this.pendingBitmaps = 0;
+    this.jumpTo = -1;
+    this.clock = null; // () => media µs or null, while playing
+    this._wake = null;
+    this.decoder = null;
+    this._makeDecoder();
+    this.log(`frames: ${media.decoderConfig.codec} ${media.width}x${media.height}${media.hdr ? ' HDR' : ''}, cache up to ${this.maxFrames} frames`);
+    this._loop();
+  }
+
+  _makeDecoder() {
+    if (this.decoder && this.decoder.state !== 'closed') try { this.decoder.close(); } catch (e) {}
+    this.decoder = new VideoDecoder({
+      output: f => this._output(f),
+      error: e => {
+        this.log('frames: decoder error ' + e.message);
+        this.decoderBroken = true; this.nextOut = -1; this.cursor = null;
+        this.errors = (this.errors || 0) + 1;
+        if (this.errors > 5 && this.onFatal) this.onFatal(e.message);
+        this._signal();
+      },
+    });
+    this.decoder.configure(this.m.decoderConfig);
+    this.decoderBroken = false;
+  }
+
+  frameOf(us) { return Math.max(0, Math.round((us - this.firstPtsUs) * this.fps / 1e6)); }
+  usOf(frame) { return this.firstPtsUs + Math.round(frame * 1e6 / this.fps); }
+  clamp(f) { return Math.max(0, Math.min(f, this.totalFrames - 1)); }
+
+  setFps(f) {
+    if (!f || Math.abs(f - this.fps) < 1e-9) return;
+    this.fps = f;
+    this.totalFrames = this.m.durationUs ? Math.max(1, Math.floor((this.m.durationUs - this.firstPtsUs) * f / 1e6)) : Infinity;
+    for (const b of this.cache.values()) b.close();
+    this.cache.clear(); this.holes.clear(); this.nextOut = -1;
+    this.shown = -1;
+    this.gen++; this._signal();
+  }
+
+  // ------------------------------------------------------------------ cache
+
+  isCached(f) { return this.cache.has(f); }
+
+  _store(f, bmp) {
+    if (this.cache.has(f)) { this.cache.get(f).close(); this.cache.set(f, bmp); return true; }
+    if (this.cache.size >= this.maxFrames) {
+      let far = -1, farDist = -1;
+      for (const k of this.cache.keys()) {
+        if (k === this.shown) continue;
+        const d = Math.abs(k - this.focus);
+        if (d > farDist) { farDist = d; far = k; }
+      }
+      if (far < 0 || Math.abs(f - this.focus) >= farDist) { bmp.close(); return false; }
+      this.cache.get(far).close(); this.cache.delete(far);
+    }
+    this.cache.set(f, bmp);
+    return true;
+  }
+
+  /** Draws frame f now if cached. */
+  showNow(f) {
+    const b = this.cache.get(f);
+    if (!b) return false;
+    this.shown = f;
+    this.onShown(f, b);
+    return true;
+  }
+
+  get bitmap() { return this.cache.get(this.shown) || null; }
+
+  nearestCached(from, to) {
+    if (to >= from) { for (let f = to; f >= from; f--) if (this.cache.has(f)) return f; }
+    else { for (let f = to; f <= from; f++) if (this.cache.has(f)) return f; }
+    return -1;
+  }
+
+  // ------------------------------------------------------------------ requests
+
+  _signal() { const w = this._wake; this._wake = null; if (w) w(); }
+
+  /** Get frame f on screen as soon as possible. Resolves when it is shown. */
+  show(f) {
+    f = this.clamp(f);
+    if (this.mode !== PAUSED && this.mode !== PLAY) this.stopScan();
+    if (this.mode === PLAY) { this._playJump(f); return Promise.resolve(); }
+    if (this.showNow(f)) { this.focus = f; this._signal(); return Promise.resolve(); }
+    return this._want(f, false);
+  }
+
+  /** Any frame near f will do (scrubbing): the first decoded after the seek. */
+  showApprox(f) {
+    f = this.clamp(f);
+    if (this.mode === PLAY) { this._playJump(f); return Promise.resolve(); }
+    if (this.showNow(f)) { this.focus = f; this._signal(); return Promise.resolve(); }
+    return this._want(f, true);
+  }
+
+  _want(f, approx) {
+    this.urgent = f; this.urgentApprox = approx; this.focus = f; this.gen++;
+    return new Promise(res => { this._urgentDone = res; this._signal(); });
+  }
+
+  _urgentStored(f, approx) {
+    if (this.mode === PAUSED) this.showNow(f);
+    const r = this._urgentDone; this._urgentDone = null;
+    if (r) r(f);
+  }
+
+  // ------------------------------------------------------------------ planner
+
+  _missing(f) { return f >= 0 && f < this.totalFrames && !this.holes.has(f) && !this.cache.has(f); }
+  _firstMissing(a, b) { for (let x = Math.max(0, a); x <= Math.min(b, this.totalFrames - 1); x++) if (this._missing(x)) return x; return -1; }
+  _lastMissing(a, b) { for (let x = Math.min(b, this.totalFrames - 1); x >= Math.max(0, a); x--) if (this._missing(x)) return x; return -1; }
+
+  _choose() {
+    const u = this.urgent;
+    if (u >= 0) {
+      if (!this._missing(u)) { this.urgent = -1; if (this.cache.has(u) || this.holes.has(u)) this._urgentStored(u, false); }
+      else return { lo: this.urgentApprox ? u : Math.max(0, u - 8), hi: u, urgent: true, approx: this.urgentApprox, keepFrom: this.urgentApprox ? u : Math.max(0, u - 8) };
+    }
+    const f = this.focus, slots = this.maxFrames;
+    if (this.mode === PAUSED) {
+      const fwd = Math.min(48, Math.floor(slots / 4)), back = Math.min(240, Math.floor(slots / 2));
+      if (this._missing(f)) return { lo: f, hi: f, keepFrom: f };
+      let m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
+      m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: f - back };
+    } else if (this.mode === PLAY || this.mode === FWD) {
+      const ahead = Math.min(96, Math.floor(slots / 2));
+      const m = this._firstMissing(f, f + ahead); if (m >= 0) return { lo: m, hi: f + ahead, keepFrom: m };
+    } else if (this.mode === BACK) {
+      const behind = Math.max(16, Math.floor(slots * 0.6));
+      const hi = this._lastMissing(f - behind, f);
+      if (hi >= 0) { const chunk = hi >= f - 2 ? 8 : Math.max(24, behind >> 1); return { lo: Math.max(f - behind, hi - chunk + 1, 0), hi, keepFrom: f - behind }; }
+    }
+    return null;
+  }
+
+  async _loop() {
+    while (!this.closed) {
+      if (this.errors > 5) { await new Promise(r => { this._wake = r; }); continue; } // decoder can't work: stop trying
+      const job = this._choose();
+      if (!job) { await new Promise(r => { this._wake = r; }); continue; }
+      try { await this._run(job, this.gen); }
+      catch (e) { this.log('frames: decode error ' + (e && e.message)); this.nextOut = -1; await new Promise(r => setTimeout(r, 50)); }
+    }
+  }
+
+  async _waitQueue() {
+    while (this.decoder.decodeQueueSize > 6 || this.pendingBitmaps > 6) await new Promise(r => setTimeout(r, 2));
+  }
+
+  async _run(job, gen) {
+    if (this.decoderBroken) this._makeDecoder();
+    const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && job.lo - this.nextOut < 6 * this.fps;
+    if (!canContinue) {
+      this.decoder.reset();
+      this.decoder.configure(this.m.decoderConfig);
+      this.cursor = await this.m.videoCursor(this.usOf(job.lo) + Math.round(250000 / this.fps));
+      this.keyUs = this.cursor.keyPts;
+      this.nextOut = -1;
+      this.lastOut = -1;
+      this.storedApprox = false;
+    }
+    this.job = job;
+    this.jobStored = 0;
+    let fedPastHi = 0, eof = false;
+    const t0 = performance.now();
+    try {
+      while (!this.closed) {
+        if (gen !== this.gen && !(job.urgent && this.urgent === job.hi)) return;
+        if (this.lastOut >= job.hi || (job.approx && this.storedApprox)) break;
+        if (this.decoderBroken) return;
+        await this._waitQueue();
+        const p = await this.cursor.next();
+        if (!p) { eof = true; break; }
+        this.decoder.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.ptsUs, data: p.data }));
+        if (this.frameOf(p.ptsUs) > job.hi) fedPastHi++;
+        // the decoder keeps a few frames back for reordering; if it holds on too long, wait for it
+        if (fedPastHi > 24) {
+          const until = performance.now() + 1500;
+          while (this.lastOut < job.hi && performance.now() < until && gen === this.gen) await new Promise(r => setTimeout(r, 4));
+          if (this.lastOut < job.hi) { await this.decoder.flush(); this.nextOut = -1; this.cursor = null; }
+          break;
+        }
+        if (performance.now() - t0 > 30000) { this.log(`frames: decoding ${job.lo}-${job.hi} too slow`); break; }
+      }
+      if (eof) { await this.decoder.flush(); this.cursor = null; this.nextOut = -1; }
+      while (this.pendingBitmaps > 0) await new Promise(r => setTimeout(r, 1));
+    } finally {
+      this.job = null;
+    }
+    if (!job.approx && !this.cache.has(job.lo) && gen === this.gen) {
+      const n = (this.failures.get(job.lo) || 0) + 1;
+      this.failures.set(job.lo, n);
+      if (eof || n >= 3) { for (let f = job.lo; f <= Math.min(job.hi, this.totalFrames - 1); f++) if (!this.cache.has(f)) this.holes.add(f); }
+    }
+    if (job.urgent && this.urgent === job.hi && (this.holes.has(job.hi) || !this.cache.has(job.hi))) {
+      if (this.holes.has(job.hi) || eof) { this.urgent = -1; this._urgentStored(this.nearestCached(job.hi - 30, job.hi), true); }
+    }
+  }
+
+  _output(frame) {
+    const idx = this.frameOf(frame.timestamp);
+    if (frame.timestamp < this.keyUs) { frame.close(); return; } // leading frames of an open GOP
+    this.lastOut = Math.max(this.lastOut, idx);
+    this.nextOut = idx + 1;
+    const job = this.job;
+    let want = false;
+    if (job) want = (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx)) || (job.approx && !this.storedApprox);
+    else want = !this.cache.has(idx) && Math.abs(idx - this.focus) < this.maxFrames / 2;
+    if (!want) { frame.close(); return; }
+    if (job && job.approx) this.storedApprox = true;
+    this.pendingBitmaps++;
+    createImageBitmap(frame).then(bmp => {
+      frame.close();
+      this.pendingBitmaps--;
+      if (this.closed) { bmp.close(); return; }
+      if (this._store(idx, bmp)) {
+        if (job && job.urgent && (idx === job.hi || job.approx) && (this.urgent === job.hi)) { this.urgent = -1; this._urgentStored(idx, job.approx); }
+        else if (this.mode === PAUSED && idx === this.focus && this.shown !== idx && this.urgent < 0) this.showNow(idx);
+      }
+    }, () => { frame.close(); this.pendingBitmaps--; });
+  }
+
+  // ------------------------------------------------------------------ playing & scanning
+
+  /** Play from the frame on screen. clock() gives the media time (µs) or null until sound has started. */
+  play(clock) {
+    this.mode = PLAY;
+    this.clock = clock;
+    this.playStart = performance.now();
+    this.timerFrom = Math.max(0, this.shown);
+    this.gen++; this._signal();
+    this._tick();
+  }
+
+  _playJump(f) {
+    this.jumpTo = f;
+    this.urgent = f; this.urgentApprox = false; this.focus = f; this.gen++; this._signal();
+    this.timerFrom = f; this.playStart = performance.now();
+  }
+
+  pause() {
+    this.mode = PAUSED;
+    this.jumpTo = -1;
+    if (this.shown >= 0) this.focus = this.shown;
+    this.gen++; this._signal();
+  }
+
+  startScan(forward, speed) {
+    this.mode = forward ? FWD : BACK;
+    this.scanFrom = Math.max(0, this.shown);
+    this.scanSpeed = speed;
+    this.scanStart = performance.now();
+    this.scanStalled = 0;
+    this.lastTick = this.scanStart;
+    this.focus = this.scanFrom;
+    this.gen++; this._signal();
+    this._tick();
+  }
+
+  stopScan() {
+    if (this.mode !== FWD && this.mode !== BACK) return -1;
+    this.mode = PAUSED;
+    this.focus = Math.max(0, this.shown);
+    this.gen++; this._signal();
+    return this.shown;
+  }
+
+  get playing() { return this.mode === PLAY; }
+  get scanning() { return this.mode === FWD || this.mode === BACK; }
+
+  _tick() {
+    if (this._ticking) return;
+    this._ticking = true;
+    const step = () => {
+      if (this.closed || this.mode === PAUSED) { this._ticking = false; return; }
+      const now = performance.now();
+      if (this.mode === PLAY) this._playTick(now);
+      else this._scanTick(now, this.mode === FWD ? 1 : -1);
+      this.lastTick = now;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  _playTick(now) {
+    if (this.jumpTo >= 0) { if (this.showNow(this.jumpTo)) this.jumpTo = -1; else return; }
+    let us = this.clock ? this.clock() : null;
+    if (us == null) {
+      if (this.clock && now - this.playStart < 700) return; // let the sound start first
+      us = this.usOf(this.timerFrom) + (now - this.playStart) * 1000 * (this.rate || 1);
+    }
+    const target = this.clamp(Math.floor((us - this.firstPtsUs) * this.fps / 1e6 + 1e-3));
+    const cur = this.shown;
+    if (target !== this.focus) { this.focus = target; this._signal(); }
+    if (target > cur) { const pick = this.nearestCached(cur + 1, target); if (pick > cur) this.showNow(pick); }
+    if (target >= this.totalFrames - 1 && this.shown >= this.totalFrames - 1 && this.onEnded) this.onEnded();
+  }
+
+  _scanTick(now, dir) {
+    const cur = this.shown, next = cur + dir;
+    if (next < 0 || next >= this.totalFrames) return;
+    if (!this.cache.has(next)) { this.scanStalled += now - this.lastTick; if (this.focus !== cur) { this.focus = cur; this._signal(); } return; }
+    const elapsed = (now - this.scanStart - this.scanStalled) / 1000 * this.scanSpeed;
+    const target = this.scanFrom + dir * Math.floor(elapsed * this.fps);
+    if ((target - cur) * dir <= 0) return;
+    let f = cur;
+    while ((target - f) * dir > 0 && this.cache.has(f + dir)) f += dir;
+    if (f !== cur) { this.showNow(f); this.focus = f; this._signal(); }
+  }
+
+  close() {
+    this.closed = true;
+    this._signal();
+    try { this.decoder.close(); } catch (e) {}
+    for (const b of this.cache.values()) b.close();
+    this.cache.clear();
+  }
+}
