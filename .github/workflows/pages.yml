@@ -18,6 +18,13 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp files with this version (so browsers never mix old and new scripts)
+        run: |
+          V=${GITHUB_SHA::10}
+          MAP=$(cd js && for f in *.js; do printf '"./js/%s":"./js/%s?v=%s",' "$f" "$f" "$V"; done)
+          sed -i "s|<!--IMPORTMAP-->|<script type=\"importmap\">{\"imports\":{${MAP%,}}}</script>|" index.html
+          sed -i "s|?v=dev|?v=$V|g" index.html
+          grep -c importmap index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
