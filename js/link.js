@@ -102,13 +102,17 @@ export async function openLinkDialog(player, presetPhoneFile = null) {
 
   const res = await dialog({
     title: isNew ? `Line up "${file.name}"` : `Line up with "${P.displayName}" (${P.notes.length} notes)`,
-    body: `<p class="muted small">Step the phone side until both pictures show the same frame (try a cut or a flash). Most copies of the same release need no change.</p>
+    body: `<p class="muted small">Step the right side until both pictures show the same frame (try a cut or a flash). Most copies of the same release need no change.</p>
       <div class="align">
-        <div><div class="cap">This PC file · ${esc(player.file.name)}</div><canvas id="lkL"></canvas>
+        <div><div class="cap">This file · ${esc(player.file.name)}</div><canvas id="lkL"></canvas>
           <div class="row"><button type="button" data-l="-24">−1 s</button><button type="button" data-l="-1">−1 frame</button><button type="button" data-l="1">+1 frame</button><button type="button" data-l="24">+1 s</button></div></div>
-        <div><div class="cap">Phone file · ${esc(file.name)}</div><canvas id="lkR"></canvas>
+        <div><div class="cap">Lined up with · ${esc(file.name)}</div><canvas id="lkR"></canvas>
           <div class="row"><button type="button" data-r="-24">−1 s</button><button type="button" data-r="-1">−1 frame</button><button type="button" data-r="1">+1 frame</button><button type="button" data-r="24">+1 s</button>
           <button type="button" id="lkFlick">Flicker compare</button></div></div>
+      </div>
+      <div class="row" style="margin-top:10px;align-items:center;gap:8px;display:flex">
+        <button type="button" id="lkRandom" class="primary">🎲 Random frame</button>
+        <span class="muted small">Jumps both files to the same random moment – try a few to check they match everywhere.</span>
       </div>
       <p id="lkInfo" class="muted small"></p>`,
     buttons: [{ label: 'Cancel', value: null }, { label: isNew ? 'Link' : 'Link and merge notes', value: 'ok', cls: 'primary' }],
@@ -116,6 +120,15 @@ export async function openLinkDialog(player, presetPhoneFile = null) {
       L = d.querySelector('#lkL'); R = d.querySelector('#lkR');
       for (const b of d.querySelectorAll('[data-l]')) b.onclick = async () => { const n = +b.dataset.l; await player.goTo(player.cur + (Math.abs(n) > 1 ? Math.round(player.fps) * Math.sign(n) : n)); refresh(); };
       for (const b of d.querySelectorAll('[data-r]')) b.onclick = () => { const n = +b.dataset.r; dUs += (Math.abs(n) > 1 ? 1e6 * Math.sign(n) : 1e6 / eng.fps * n); refresh(); };
+      d.querySelector('#lkRandom').onclick = async e => {
+        const btn = e.target;
+        btn.disabled = true;
+        const total = player.engine.totalFrames;
+        const f = Math.floor(total * (0.03 + Math.random() * 0.94));
+        await player.goTo(f);
+        await refresh();
+        btn.disabled = false;
+      };
       d.querySelector('#lkFlick').onclick = e => {
         if (flickT) { clearInterval(flickT); flickT = null; flick = false; e.target.classList.remove('on'); drawRight(); return; }
         e.target.classList.add('on');
