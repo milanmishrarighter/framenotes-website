@@ -24,7 +24,9 @@ function upsertFile(p, entry) {
  * Puts the PC file (key kc, currently in project C at offset oc) into project P, where
  * phoneTime = pcTime + dUs. C's notes move over (shifted onto P's timeline). Returns P.
  */
-export async function linkProjects(C, P, pc, dUs) {
+export async function linkProjects(C, P, pc, dUs, refOff = 0) {
+  // refOff: offset of the file pc was lined up against (0 for the movie's own file); refTime = pcTime + dUs
+  dUs -= refOff;
   const now = Date.now();
   if (C && C.id === P.id) {
     upsertFile(P, { key: pc.key, name: pc.name, size: pc.size, device: 'pc', offsetUs: -dUs });
@@ -83,7 +85,8 @@ export async function openLinkDialog(player, presetPhoneFile = null) {
   const eng = new FrameEngine(media, { budgetBytes: 400 * 1048576, onShown: () => drawRight() });
   const pe = player.engine;
   const existing = fileEntry(P, player.fileKey);
-  let dUs = existing ? -existing.offsetUs : 0; // phoneTime = pcTime + dUs
+  const refOff = phoneKey === P.key ? 0 : ((fileEntry(P, phoneKey) || {}).offsetUs || 0);
+  let dUs = existing ? refOff - existing.offsetUs : 0; // refTime = pcTime + dUs
   let flick = false, flickT = null;
   const pcUs = () => FM.frameToUs(player.cur, player.fps);
   const phoneFrame = () => Math.max(0, FM.usToFrame(pcUs() + dUs, eng.fps));
@@ -127,7 +130,7 @@ export async function openLinkDialog(player, presetPhoneFile = null) {
   // round the offset to whole phone frames
   dUs = Math.round(dUs * eng.fps / 1e6) * 1e6 / eng.fps;
   const pc = { key: player.fileKey, name: player.file.name, size: player.file.size };
-  const merged = await linkProjects(C, P, pc, Math.round(dUs));
+  const merged = await linkProjects(C, P, pc, Math.round(dUs), refOff);
   flash(`Linked with ${merged.displayName}`, 2500);
   player.reopen(merged);
 }

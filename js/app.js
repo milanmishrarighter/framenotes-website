@@ -66,9 +66,9 @@ function startPlayer(p, file, key) {
 /** From the phone file to the PC (high-res) copy: choose it, open it, line the two up. */
 async function switchToPc(cur) {
   const ok = await dialog({
-    title: 'Watch this movie in the PC file',
-    body: `<p>Choose the high-res copy of <b>${esc(cur.p.displayName)}</b> on this PC. Next you line it up with the phone file you're watching now (usually nothing to change), and from then on this movie opens in the PC file, with all ${cur.p.notes.length} notes.</p>`,
-    buttons: [{ label: 'Cancel', value: null }, { label: 'Choose the PC file…', value: 'ok', cls: 'primary' }],
+    title: 'Watch this movie in another file',
+    body: `<p>Choose the other copy of <b>${esc(cur.p.displayName)}</b> on this PC (e.g. the 4K file). Next you line it up with the file you're watching now (usually nothing to change), and from then on this movie opens in that file, with all ${cur.p.notes.length} notes.</p>`,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Choose the file…', value: 'ok', cls: 'primary' }],
   });
   if (ok !== 'ok') return;
   const h = await pickHandle();

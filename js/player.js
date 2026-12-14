@@ -525,7 +525,7 @@ export class Player {
     this._on($('bAudio'), 'click', () => this.audioDialog());
     this._on($('volume'), 'input', () => this.audio && this.audio.setVolume(+$('volume').value));
     this._on($('bHelp'), 'click', () => this.help());
-    this._on($('linkBtn'), 'click', () => (this.onPhoneFile && this.switchToPc) ? this.switchToPc() : openLinkDialog(this));
+    this._on($('linkBtn'), 'click', () => (this.onPhoneFile && this.switchToPc && $('linkBtn').textContent.startsWith('🎞')) ? this.switchToPc() : openLinkDialog(this));
     this._on($('sync'), 'click', () => document.getElementById('libSync').click());
     this._bindStage();
     this._bindTimeline();
@@ -536,13 +536,15 @@ export class Player {
 
   /** Watching the movie's phone file (the one its notes are timed to), not a PC copy. */
   get onPhoneFile() {
-    return this.fileKey === this.p.key && !(this.p.files || []).some(f => f.key === this.p.key && f.device === 'pc');
+    // any file already part of this movie (its own file or a linked copy): offer switching to another copy
+    return this.fileKey === this.p.key || (this.p.files || []).some(f => f.key === this.fileKey);
   }
 
   _updateLinkBtn() {
     const linked = (this.p.files || []).some(f => f.key === this.fileKey) && this.p.key !== this.fileKey;
-    $('linkBtn').textContent = this.onPhoneFile ? '💻 Switch to PC file' : linked ? '📱 Linked to phone file' : '📱 Link phone file';
-    $('linkBtn').title = this.onPhoneFile ? 'Watch this movie in the PC (high-res) file, with these notes' : 'Link the phone version of this movie';
+    const own = this.p.notes.length > 0 || linked || this.p.fpsSource !== 'assumed';
+    $('linkBtn').textContent = this.onPhoneFile && own ? '🎞 Switch to another file' : '📱 Link phone file';
+    $('linkBtn').title = this.onPhoneFile && own ? 'Watch this movie in another copy (e.g. the 4K file), with these notes' : 'Link the phone version of this movie';
     $('linkBtn').classList.toggle('on', linked);
   }
 
