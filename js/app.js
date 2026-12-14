@@ -104,6 +104,19 @@ function syncPill(el) {
   el.title = s === 'error' ? sync.detail : sync.lastOk ? 'Last synced ' + new Date(sync.lastOk).toLocaleTimeString() : 'Sync with GitHub';
 }
 
+/** The sync button: sync now, or explain what went wrong. */
+async function syncClicked() {
+  if (!Settings.token) { settings(); return; }
+  if (sync.state === 'error') {
+    const r = await dialog({ title: 'Sync problem', body: `<p>${esc(sync.detail)}</p><p class="muted small">Notes repository: ${esc(Settings.repo)}</p>`,
+      buttons: [{ label: 'Settings', value: 'settings' }, { label: 'Try again', value: 'retry', cls: 'primary' }] });
+    if (r === 'settings') { settings(); return; }
+    if (r !== 'retry') return;
+  }
+  if (player) await player.flush();
+  sync.run();
+}
+
 async function settings() {
   const res = await dialog({
     title: 'Settings',
@@ -145,7 +158,7 @@ function init() {
     openHandle(h || { file: item.getAsFile() });
   };
   $('libSettings').onclick = settings;
-  $('libSync').onclick = () => sync.run();
+  $('libSync').onclick = syncClicked;
   sync.addEventListener('change', () => { syncPill($('libSync')); syncPill($('sync')); });
   sync.addEventListener('updated', () => { if (player) player.reload(); else renderLibrary(); });
   syncPill($('libSync'));

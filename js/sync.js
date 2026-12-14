@@ -20,14 +20,23 @@ function b64decode(b64) {
 
 async function gh(path, opts = {}) {
   const token = Settings.token;
-  if (!token) throw new Error('No GitHub token');
-  const r = await fetch(API + path, {
-    ...opts,
-    headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) },
-    cache: 'no-store',
-  });
+  if (!token) throw new Error('No GitHub token – add it in ⚙ Settings');
+  // only headers GitHub allows from web pages; a query parameter (not a cache header) keeps answers fresh
+  const url = API + path + (opts.method ? '' : (path.includes('?') ? '&' : '?') + '_=' + Date.now());
+  let r;
+  try {
+    r = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', ...(opts.headers || {}) } });
+  } catch (e) {
+    throw new Error('Can\'t reach GitHub (' + e.message + '). Check the internet connection.');
+  }
   if (r.status === 404) return null;
-  if (!r.ok) { const t = await r.text(); const e = new Error(`GitHub ${r.status}: ${t.slice(0, 200)}`); e.status = r.status; throw e; }
+  if (!r.ok) {
+    const t = await r.text();
+    let msg = t.slice(0, 200);
+    try { msg = JSON.parse(t).message || msg; } catch (x) {}
+    const hint = r.status === 401 ? ' – the token is wrong or expired' : r.status === 403 ? ' – the token has no write access to ' + Settings.repo + ' (Contents: Read and write)' : '';
+    const e = new Error(`GitHub ${r.status}: ${msg}${hint}`); e.status = r.status; throw e;
+  }
   return r.status === 204 ? {} : r.json();
 }
 

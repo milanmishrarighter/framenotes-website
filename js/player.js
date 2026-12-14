@@ -526,7 +526,7 @@ export class Player {
     this._on($('volume'), 'input', () => this.audio && this.audio.setVolume(+$('volume').value));
     this._on($('bHelp'), 'click', () => this.help());
     this._on($('linkBtn'), 'click', () => openLinkDialog(this));
-    this._on($('sync'), 'click', () => { this.flush().then(() => sync.run()); });
+    this._on($('sync'), 'click', () => document.getElementById('libSync').click());
     this._bindStage();
     this._bindTimeline();
     this._bindKeys();
