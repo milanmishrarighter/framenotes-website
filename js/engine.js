@@ -240,7 +240,12 @@ export class FrameEngine {
   }
 
   async _waitQueue() {
-    while (this.decoder.decodeQueueSize > 6 || this.pendingBitmaps > 6) await new Promise(r => setTimeout(r, 2));
+    const st = this.st;
+    while (this.decoder.decodeQueueSize > 6 || this.pendingBitmaps > 6) {
+      const t = performance.now(), dec = this.decoder.decodeQueueSize > 6;
+      await new Promise(r => setTimeout(r, 2));
+      if (st && this.st === st) { if (dec) st.waitDecoder += performance.now() - t; else st.waitConvert += performance.now() - t; }
+    }
   }
 
   async _run(job, gen) {
@@ -249,6 +254,7 @@ export class FrameEngine {
     if (!canContinue) {
       this.decoder.reset();
       this.decoder.configure(this.m.decoderConfig);
+      if (this.st) this.st.seeks++;
       this.cursor = await this.m.videoCursor(this.usOf(job.lo) + Math.round(250000 / this.fps));
       this.keyUs = this.cursor.keyPts;
       this.nextOut = -1;
@@ -266,7 +272,9 @@ export class FrameEngine {
         if (this.lastOut >= job.hi || (job.approx && this.storedApprox)) break;
         if (this.decoderBroken) return;
         await this._waitQueue();
+        const tr = performance.now();
         const p = await this.cursor.next();
+        if (this.st) { this.st.readMs += performance.now() - tr; if (p) this.st.readBytes += p.data.length; }
         if (!p) { eof = true; break; }
         this.decoder.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.ptsUs, data: p.data }));
         if (this.frameOf(p.ptsUs) > job.hi) fedPastHi++;
@@ -346,8 +354,9 @@ export class FrameEngine {
     const w = full ? this.fullW : this.cacheW, h = full ? this.fullH : this.cacheH;
     const plain = () => (w === frame.displayWidth && h === frame.displayHeight) ? createImageBitmap(frame) : createImageBitmap(frame, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
     const conv = this._hdrConverter(frame);
-    if (!conv) return plain();
-    const job = (this._hdrChain || Promise.resolve()).then(() => conv.convert(frame, w, h)).catch(e => {
+    const timed = make => { const t = performance.now(); return Promise.resolve(make()).then(b => { this._statConvert(performance.now() - t); return b; }); };
+    if (!conv) return timed(plain);
+    const job = (this._hdrChain || Promise.resolve()).then(() => timed(() => conv.convert(frame, w, h))).catch(e => {
       if (this.hdr && this.hdr === this.hdrOut) {
         // HDR output failed: carry on with the ordinary tone-mapped conversion
         this.log('frames: HDR-screen conversion failed (' + e.message + ')');
@@ -393,6 +402,7 @@ export class FrameEngine {
     this.mode = PLAY;
     this.clock = clock;
     this.playStart = performance.now();
+    this._statsStart();
     this.timerFrom = Math.max(0, this.shown);
     this.gen++; this._signal();
     this._tick();
@@ -405,6 +415,7 @@ export class FrameEngine {
   }
 
   pause() {
+    if (this.mode === PLAY) this._statsEnd();
     this.mode = PAUSED;
     this.jumpTo = -1;
     if (this.shown >= 0) this.focus = this.shown;
@@ -459,7 +470,8 @@ export class FrameEngine {
     const target = this.clamp(Math.floor((us - this.firstPtsUs) * this.fps / 1e6 + 1e-3));
     const cur = this.shown;
     if (target !== this.focus) { this.focus = target; this._signal(); }
-    if (target > cur) { const pick = this.nearestCached(cur + 1, target); if (pick > cur) this.showNow(pick); }
+    if (target > cur) { const pick = this.nearestCached(cur + 1, target); if (pick > cur) { this.showNow(pick); this._statShown(cur, pick); } }
+    this._statTick(now, target);
     if (target >= this.totalFrames - 1 && this.shown >= this.totalFrames - 1 && this.onEnded) this.onEnded();
   }
 
@@ -484,8 +496,77 @@ export class FrameEngine {
     this.scanDue = Math.max(this.scanDue + interval, now + interval * 0.5);
   }
 
+  // ------------------------------------------------------------------ playback measurements
+  // What playing costs on this computer, so a choppy film can be explained: frames shown late or
+  // skipped, how far ahead the frames were ready, and which step was the slow one.
+
+  _statsStart() {
+    this.st = { t0: performance.now(), f0: Math.max(0, this.shown), due0: null, shown: 0, skipped: 0, lateMs: 0, lateTimes: 0, lateLongest: 0,
+      lateSince: 0, aheadMin: Infinity, convN: 0, convMs: 0, convMax: 0, conv: [], waitDecoder: 0, waitConvert: 0, readMs: 0, readBytes: 0,
+      seeks: 0, hiccups: 0, lastTick: 0, longTasks: 0, longMs: 0, recent: [] };
+    if (!this._lto && typeof PerformanceObserver !== 'undefined') {
+      try {
+        this._lto = new PerformanceObserver(l => { const st = this.st; if (!st) return; for (const e of l.getEntries()) { st.longTasks++; st.longMs += e.duration; } });
+        this._lto.observe({ type: 'longtask', buffered: false });
+      } catch (e) { this._lto = null; }
+    }
+  }
+
+  _statShown(cur, pick) {
+    const st = this.st; if (!st) return;
+    st.shown++;
+    if (cur >= 0 && pick > cur + 1) st.skipped += pick - cur - 1;
+    st.recent.push(performance.now()); if (st.recent.length > 48) st.recent.shift();
+  }
+
+  _statTick(now, target) {
+    const st = this.st; if (!st) return;
+    if (st.lastTick && now - st.lastTick > 60) st.hiccups++; // the page could not draw for a while
+    st.lastTick = now;
+    if (st.due0 == null) st.due0 = target;
+    st.dueLast = target;
+    // how many frames are ready beyond the one on screen
+    let a = 0; while (a < 200 && this.cache.has(this.shown + 1 + a)) a++;
+    st.ahead = a;
+    if (now - st.t0 > 1500) st.aheadMin = Math.min(st.aheadMin, a);
+    const late = target - this.shown >= 2;
+    if (late && !st.lateSince) { st.lateSince = now; st.lateTimes++; }
+    if (!late && st.lateSince) { const d = now - st.lateSince; st.lateMs += d; st.lateLongest = Math.max(st.lateLongest, d); st.lateSince = 0; }
+  }
+
+  _statConvert(ms) {
+    const st = this.st; if (!st) return;
+    st.convN++; st.convMs += ms; st.convMax = Math.max(st.convMax, ms);
+    st.conv.push(ms); if (st.conv.length > 24) st.conv.shift();
+  }
+
+  /** Live numbers while playing (for the on-screen meter). */
+  liveStats() {
+    const st = this.st; if (!st || this.mode !== PLAY) return null;
+    const r = st.recent, fps = r.length > 1 ? (r.length - 1) * 1000 / (r[r.length - 1] - r[0]) : 0;
+    const conv = st.conv.length ? st.conv.reduce((a, c) => a + c, 0) / st.conv.length : 0;
+    return { fps, ahead: st.ahead || 0, conv, skipped: st.skipped, late: st.lateTimes, waitDecoder: st.waitDecoder, waitConvert: st.waitConvert, readMs: st.readMs };
+  }
+
+  _statsEnd() {
+    const st = this.st; this.st = null;
+    if (!st) return;
+    const secs = (performance.now() - st.t0) / 1000;
+    if (st.lateSince) { const d = performance.now() - st.lateSince; st.lateMs += d; st.lateLongest = Math.max(st.lateLongest, d); }
+    if (secs < 2) return;
+    const due = st.dueLast != null ? st.dueLast - st.f0 : 0;
+    const s1 = x => (x / 1000).toFixed(1) + ' s';
+    this.lastPlayStats = `playback ${secs.toFixed(1)} s: ${st.shown} frames shown of ${due} due, ${st.skipped} skipped, ` +
+      `late ${st.lateTimes}× (${s1(st.lateMs)} in all, longest ${Math.round(st.lateLongest)} ms), frames ready ahead at least ${st.aheadMin === Infinity ? '?' : st.aheadMin}; ` +
+      `per frame: HDR/picture conversion ${st.convN ? (st.convMs / st.convN).toFixed(1) : '?'} ms avg, ${Math.round(st.convMax)} ms max; ` +
+      `held up by: decoder ${s1(st.waitDecoder)}, conversion ${s1(st.waitConvert)}, file reading ${s1(st.readMs)} (${(st.readBytes / 1048576 / secs).toFixed(1)} MB/s of video); ` +
+      `decoder restarts ${st.seeks}; page busy ${st.longTasks}× (${s1(st.longMs)}); screen hiccups ${st.hiccups}; cache ${this.maxFrames} frames at ${this.cacheW}x${this.cacheH}`;
+    this.log(this.lastPlayStats);
+  }
+
   close() {
     this.closed = true;
+    if (this._lto) { try { this._lto.disconnect(); } catch (e) {} this._lto = null; }
     this._signal();
     try { this.decoder.close(); } catch (e) {}
     for (const b of this.cache.values()) b.close();

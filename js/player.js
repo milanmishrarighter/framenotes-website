@@ -662,6 +662,26 @@ export class Player {
   }
 
   /** Shows which way an HDR film is shown; hover for the reason. */
+  /** On-screen playback meter: frames per second, frames ready ahead, conversion time, what holds playing up. */
+  toggleMeter() {
+    const m = $('meter');
+    this.meterOn = !this.meterOn;
+    m.classList.toggle('hidden', !this.meterOn);
+    clearInterval(this._meterT);
+    if (!this.meterOn) return;
+    const upd = () => {
+      const e = this.engine; if (!e) return;
+      const s = e.liveStats();
+      if (!s) { m.classList.remove('bad'); m.textContent = e.lastPlayStats ? 'Last play: ' + e.lastPlayStats.replace(/; /g, '\n').replace(/, (late|frames ready)/g, ',\n$1') : 'Play the film to measure it'; return; }
+      const bad = s.fps < this.fps * 0.9 || s.ahead < 4;
+      m.classList.toggle('bad', bad);
+      m.textContent = `${s.fps.toFixed(1)} / ${this.fps.toFixed(3)} fps   ready ahead ${s.ahead}\n` +
+        `conversion ${s.conv.toFixed(1)} ms/frame   skipped ${s.skipped}   late ${s.late}×\n` +
+        `waiting: decoder ${(s.waitDecoder / 1000).toFixed(1)} s · conversion ${(s.waitConvert / 1000).toFixed(1)} s · file ${(s.readMs / 1000).toFixed(1)} s`;
+    };
+    upd(); this._meterT = setInterval(upd, 250);
+  }
+
   _hdrBadge() {
     const e = this.engine, b = $('hdrBadge');
     if (!e || !e.isHdr) { b.classList.add('hidden'); return; }
@@ -858,6 +878,7 @@ export class Player {
           else if (this.view.scale > 1) this.setView({ scale: 1, cx: 0.5, cy: 0.5 });
           break;
         case k === '?': this.help(); break;
+        case k === 's' || k === 'S': this.toggleMeter(); break;
       }
     });
     this._on(window, 'keyup', e => {
@@ -934,7 +955,7 @@ export class Player {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
-      ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
