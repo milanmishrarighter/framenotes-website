@@ -32,6 +32,7 @@ uniform int transfer;      // 1 = PQ, 2 = HLG
 uniform vec4 vis;
 uniform float exposure;
 uniform int look;          // 0 = libplacebo table (mpv), 1 = VLC 3 for Windows (also close to PotPlayer)
+uniform bool floatPQ;      // float route, but the browser handed over the PQ/HLG signal itself (seen on NVIDIA, Chrome 158)
 uniform bool untagged;     // float route, but the decoder didn't label the frame HDR: undo the browser's ordinary-video reading
 uniform bool outPQ;        // for the HDR screen (hdrout.js): PQ BT.2020 out instead of the SDR look
 uniform float ditherAmp;   // PQ out into 8 bits: dithered
@@ -68,6 +69,10 @@ void main() {
     if (!fullRange) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); cb = (cb - 128.0 / 255.0) * (255.0 / 224.0); cr = (cr - 128.0 / 255.0) * (255.0 / 224.0); }
     else { cb -= 0.5; cr -= 0.5; }
     vec3 e = clamp(vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb), 0.0, 1.0);
+    nits = transfer == 2 ? hlgToNits(e) : pqDecode(e);
+  } else if (floatPQ) {
+    // the browser converted the colours to RGB but left the HDR signal encoded: decode it here
+    vec3 e = clamp(texture(F, uv).rgb, 0.0, 1.0);
     nits = transfer == 2 ? hlgToNits(e) : pqDecode(e);
   } else if (untagged) {
     // the browser read the HDR signal as ordinary video (Chrome: BT.601 colours, measured): back to
@@ -195,12 +200,50 @@ export class HdrConverter {
   _float(frame) {
     const gl = this.gl;
     gl.uniform1i(this.u('untagged'), HdrConverter.wants(frame) ? 0 : 1);
+    gl.uniform1i(this.u('floatPQ'), this.floatPQ ? 1 : 0);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.tex[3]);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, frame.displayWidth, frame.displayHeight, 0, gl.RGBA, gl.HALF_FLOAT, frame);
     const err = gl.getError();
     if (err) throw new Error('WebGL error ' + err);
     gl.uniform1i(this.u('srcMode'), 1);
+  }
+
+  /**
+   * What the browser's float upload holds: light (1.0 = 203 nits, highlights above 1) or the encoded
+   * HDR signal (never above 1). Measured on a real NVIDIA PC (Chrome 158, graphics-card frames): the
+   * encoded signal. So for graphics-card frames the signal is assumed, unless values above 1 show up.
+   * Returns the largest value in a sample of rows.
+   */
+  _floatMax(frame) {
+    const gl = this.gl;
+    this._float(frame);
+    if (!gl.getExtension('EXT_color_buffer_float')) return -1;
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tex[3], 0);
+    let mx = -1;
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+      const W = frame.displayWidth, H = frame.displayHeight, row = new Float32Array(W * 4);
+      for (let i = 0; i < 48; i++) {
+        gl.readPixels(0, Math.floor((i + 0.5) * H / 48), W, 1, gl.RGBA, gl.FLOAT, row);
+        for (let j = 0; j < row.length; j += 4) mx = Math.max(mx, row[j], row[j + 1], row[j + 2]);
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fb);
+    while (gl.getError()) {}
+    return mx;
+  }
+
+  /** Once per film for the float route: light levels or encoded signal? */
+  _checkFloat(frame) {
+    if (this.floatChecked) return;
+    this.floatChecked = true;
+    let mx = -1;
+    try { mx = this._floatMax(frame); } catch (e) {}
+    this.floatPQ = this.forceFloatPQ != null ? this.forceFloatPQ : (frame.format == null && !(mx > 1.02));
+    this.log(`frames: browser float upload ${this.floatPQ ? 'holds the encoded HDR signal – decoding it on the page' : 'holds light levels'} (largest value ${mx.toFixed(3)}, frame format ${frame.format})`);
   }
 
   /** Loads the libplacebo table for the film's peak (the nearest of 1000/2000/4000/10000 nits). */
@@ -249,6 +292,7 @@ export class HdrConverter {
       gl.uniform1i(this.u('look'), this.look === 'vlc' ? 1 : 0);
       if (this.look !== 'vlc') await this._loadLut();
       const read = () => { const px = new Uint8Array(w * h * 4); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px); return px; };
+      this._checkFloat(frame);
       await this._raw(frame, plan); const a = read();
       this._float(frame); const b = read();
       let d = 0; const per = [];
@@ -282,8 +326,8 @@ export class HdrConverter {
     let path = 'GPU light levels';
     if (this.useRaw && plan && !this.rawFailed) {
       try { await this._raw(frame, plan); path = 'raw ' + frame.format; }
-      catch (e) { this.rawFailed = true; this.log('frames: raw HDR pixels unavailable (' + e.message + ')'); this._float(frame); }
-    } else this._float(frame);
+      catch (e) { this.rawFailed = true; this.log('frames: raw HDR pixels unavailable (' + e.message + ')'); this._checkFloat(frame); this._float(frame); }
+    } else { this._checkFloat(frame); this._float(frame); }
     if (path !== this.path) { this.path = path; this.log(`frames: HDR light read from ${path} (frame format ${frame.format})`); }
     gl.uniform1i(this.u('transfer'), this.tf(frame) === 'hlg' ? 2 : 1);
     gl.uniform1f(this.u('exposure'), this.exposure);
