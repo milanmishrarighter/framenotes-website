@@ -104,12 +104,31 @@ export class FrameEngine {
   showNow(f) {
     const b = this.cache.get(f);
     if (!b) return false;
+    if (this.placeholder && this.placeholder !== b) { this.placeholder.close(); this.placeholder = null; }
     this.shown = f;
     this.onShown(f, b);
     return true;
   }
 
-  get bitmap() { return this.cache.get(this.shown) || null; }
+  get bitmap() { return this.cache.get(this.shown) || this.placeholder || null; }
+
+  /** True once HDR frames are being converted by the page (the brightness slider then works inside the conversion). */
+  get isHdr() { return !!this.hdr; }
+
+  /** HDR exposure (brightness slider): rebuilds the cached frames, keeping the picture up meanwhile. */
+  setExposure(v) {
+    this.exposure = v;
+    if (!this.hdr || Math.abs(this.hdr.exposure - v) < 1e-6) return;
+    this.hdr.exposure = v;
+    const keep = this.shown;
+    if (this.placeholder && this.placeholder !== this.cache.get(keep)) this.placeholder.close();
+    this.placeholder = this.cache.get(keep) || null;
+    for (const [k, b] of this.cache) if (b !== this.placeholder) b.close();
+    this.cache.clear();
+    if (this.sharp) { this.sharp.bmp.close(); this.sharp = null; }
+    this.nextOut = -1; this.cursor = null;
+    if (keep >= 0) this._want(keep, false);
+  }
 
   nearestCached(from, to) {
     if (to >= from) { for (let f = to; f >= from; f--) if (this.cache.has(f)) return f; }
@@ -318,7 +337,9 @@ export class FrameEngine {
     if (!this.hdr) {
       try {
         this.hdr = new HdrConverter(this.log);
-        this.hdr.refWhite = Settings.hdrWhite;
+        this.hdr.peak = this.m.hdrPeak || 1000;
+        this.hdr.exposure = this.exposure || 1;
+        if (this.onHdr) setTimeout(() => this.onHdr(), 0);
         this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) converted by the page (GPU light levels), white = ${Settings.hdrWhite} nits`);
       } catch (e) { this.log('frames: HDR conversion unavailable (' + e.message + ')'); this.hdrFailed = true; return null; }
     }

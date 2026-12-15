@@ -61,6 +61,8 @@ export class Player {
     const budget = (Settings.cacheMB || 3072) * 1048576;
     const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
     this.engine = new FrameEngine(m, { budgetBytes: budget, targetWidth: stageW, log: s => this.log(s), onShown: f => this._shown(f), onSharp: () => { this.dirty = true; this._draw(); } });
+    this.engine.exposure = Settings.brightness;
+    this.engine.onHdr = () => this._applyBrightness(Settings.brightness, false); // slider now works inside the HDR conversion
     this.engine.onEnded = () => this.pause();
     this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
     this.audio = new AudioPlayer(m, s => this.log(s));
@@ -601,9 +603,10 @@ export class Player {
     this._on($('bSubs'), 'click', () => this.subsDialog());
     this._on($('bAudio'), 'click', () => this.audioDialog());
     this._on($('volume'), 'input', () => this.audio && this.audio.setVolume(+$('volume').value));
-    this._applyBrightness(Settings.brightness);
-    this._on($('brightness'), 'input', () => { const v = Math.pow(2, +$('brightness').value); Settings.brightness = v; this._applyBrightness(v); });
-    this._on($('brightness'), 'dblclick', () => { Settings.brightness = 1; this._applyBrightness(1); });
+    this._applyBrightness(Settings.brightness, true);
+    this._on($('brightness'), 'input', () => this._applyBrightness(Math.pow(2, +$('brightness').value), false));
+    this._on($('brightness'), 'change', () => this._applyBrightness(Math.pow(2, +$('brightness').value), true));
+    this._on($('brightness'), 'dblclick', () => this._applyBrightness(1, true));
     this._on($('bHelp'), 'click', () => this.help());
     this._on($('linkBtn'), 'click', () => (this.onPhoneFile && this.switchToPc && $('linkBtn').textContent.startsWith('🎞')) ? this.switchToPc() : openLinkDialog(this));
     this._on($('sync'), 'click', () => document.getElementById('libSync').click());
@@ -612,12 +615,24 @@ export class Player {
     this._bindKeys();
   }
 
-  /** Picture brightness (display only, for any video): 1 = as decoded. */
-  _applyBrightness(v) {
-    $('video').style.filter = Math.abs(v - 1) < 0.01 ? '' : `brightness(${v.toFixed(3)})`;
+  /**
+   * Brightness slider. HDR films: exposure inside the HDR conversion (highlights roll off properly);
+   * while dragging a quick preview, on release the frames are rebuilt. Other videos: a display filter.
+   */
+  _applyBrightness(v, final) {
+    Settings.brightness = v;
     $('brightness').value = String(Math.log2(v));
     $('brightness').title = `Brightness ${Math.round(v * 100)}% (double-click: 100%)`;
     const l = $('brightLabel'); if (l) l.textContent = Math.round(v * 100) + '%';
+    const e = this.engine;
+    if (e && e.isHdr) {
+      const applied = e.exposure || 1;
+      $('video').style.filter = !final && Math.abs(v / applied - 1) > 0.01 ? `brightness(${(v / applied).toFixed(3)})` : '';
+      if (final) e.setExposure(v);
+    } else {
+      if (e) e.exposure = v; // used if the film turns out to be HDR
+      $('video').style.filter = Math.abs(v - 1) < 0.01 ? '' : `brightness(${v.toFixed(3)})`;
+    }
   }
 
   _sel() { return this.p.notes.find(x => x.id === this.selId); }

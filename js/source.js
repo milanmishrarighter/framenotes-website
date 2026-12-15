@@ -102,6 +102,8 @@ export class Media {
     m.displayWidth = vt.displayWidth || (vt.parH ? Math.round(vt.width * vt.parH / vt.parV) : vt.width);
     m.displayHeight = vt.displayHeight || vt.height;
     m.hdr = vt.transfer === 16 ? 'pq' : vt.transfer === 18 ? 'hlg' : '';
+    // the film's peak brightness for tone mapping: MaxCLL, else the mastering display's maximum
+    m.hdrPeak = (vt.maxCLL > 100 && vt.maxCLL <= 10000) ? vt.maxCLL : (vt.masteringMax > 100 && vt.masteringMax <= 10000) ? Math.round(vt.masteringMax) : 1000;
     m.decoderConfig = { codec: cfg.codec, codedWidth: vt.width, codedHeight: vt.height, optimizeForLatency: true };
     if (cfg.description) m.decoderConfig.description = cfg.description;
     let ok = false;

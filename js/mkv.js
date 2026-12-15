@@ -195,6 +195,8 @@ export class MkvFile {
                 if (k.id === ID.TRANSFER) t.transfer = uint(b, k.data, k.size);
                 if (k.id === ID.PRIMARIES) t.primaries = uint(b, k.data, k.size);
                 if (k.id === ID.BITS) t.bitDepth = uint(b, k.data, k.size);
+                if (k.id === 0x55BC) t.maxCLL = uint(b, k.data, k.size); // brightest pixel in the film (nits)
+                if (k.id === 0x55D0) for (const mm of children(b, k.data, k.end)) if (mm.id === 0x55D9) t.masteringMax = float(b, mm.data, mm.size);
               }
             }
             break;
