@@ -52,6 +52,9 @@ export const Settings = {
   get brightness() { try { return +(localStorage.getItem('fn_bright') || 1) || 1; } catch (e) { return 1; } },
   set brightness(v) { try { localStorage.setItem('fn_bright', String(v)); } catch (e) {} },
   set hdrWhite(v) { try { localStorage.setItem('fn_hdr_white', String(v)); } catch (e) {} },
+  /** 'auto': HDR films in real HDR when the screen is HDR; 'off': always tone-mapped to ordinary range. */
+  get hdrOutput() { try { return localStorage.getItem('fn_hdr_out') || 'auto'; } catch (e) { return 'auto'; } },
+  set hdrOutput(v) { try { localStorage.setItem('fn_hdr_out', v); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
 };

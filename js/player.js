@@ -9,6 +9,7 @@ import { sync } from './sync.js';
 import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge } from './model.js';
 import { dialog, choose, prompt, flash, esc } from './ui.js';
 import { openLinkDialog } from './link.js';
+import { HdrScreen, drawable } from './hdrout.js';
 
 const $ = id => document.getElementById(id);
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
@@ -60,7 +61,10 @@ export class Player {
     if (fpsOverride) m.fps = fpsOverride;
     const budget = (Settings.cacheMB || 3072) * 1048576;
     const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
-    this.engine = new FrameEngine(m, { budgetBytes: budget, targetWidth: stageW, log: s => this.log(s), onShown: f => this._shown(f), onSharp: () => { this.dirty = true; this._draw(); } });
+    // HDR film on a screen in HDR mode: shown in real HDR, like PotPlayer
+    this.hdrScreen = m.hdr && Settings.hdrOutput !== 'off' ? await HdrScreen.create($('hdrvideo'), s => this.log(s)) : null;
+    if (m.hdr && Settings.hdrOutput === 'off') this.log('screen: HDR output switched off in Settings – HDR films are tone-mapped');
+    this.engine = new FrameEngine(m, { budgetBytes: budget, targetWidth: stageW, hdrScreen: this.hdrScreen, log: s => this.log(s), onShown: f => this._shown(f), onSharp: () => { this.dirty = true; this._draw(); } });
     this.engine.exposure = Settings.brightness;
     this.engine.onHdr = () => this._applyBrightness(Settings.brightness, false); // slider now works inside the HDR conversion
     this.engine.onEnded = () => this.pause();
@@ -161,7 +165,7 @@ export class Player {
   _resize() {
     const w = $('stagewrap');
     this.dpr = window.devicePixelRatio || 1;
-    for (const c of [$('video'), $('overlay')]) { c.width = Math.round(w.clientWidth * this.dpr); c.height = Math.round(w.clientHeight * this.dpr); }
+    for (const c of [$('video'), $('overlay'), $('hdrvideo')]) { c.width = Math.round(w.clientWidth * this.dpr); c.height = Math.round(w.clientHeight * this.dpr); }
     const t = $('timeline'); t.width = Math.round(t.clientWidth * this.dpr); t.height = Math.round(t.clientHeight * this.dpr);
     this.dirty = true; this._draw(); this._drawTimeline();
   }
@@ -220,8 +224,19 @@ export class Player {
       const sharp = e && e.sharp && e.sharp.frame === this.cur && this.view.scale > 1.2 ? e.sharp.bmp : null;
       if (e && !sharp && this.view.scale > 1.2 && !this.playing && !e.scanning) e.requestSharp(this.cur);
       const bmp = sharp || (e && e.bitmap);
-      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height);
-      if (bmp) {
+      let hdrShown = false;
+      if (bmp && bmp.gpu) {
+        // HDR frame for the HDR screen: drawn on the WebGPU canvas underneath
+        try {
+          if (!e.hdrOut) throw new Error('no HDR output');
+          e.hdrOut.draw(bmp, this.picRect(), e.exposure || 1, this.view.scale < 4);
+          hdrShown = true;
+        } catch (err) { if (e.hdrOut) e.dropHdrOut(err.message); }
+      }
+      $('hdrvideo').classList.toggle('hidden', !hdrShown);
+      if (hdrShown) ctx.clearRect(0, 0, c.width, c.height);
+      else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height); }
+      if (bmp && !bmp.gpu) {
         const r = this.picRect();
         ctx.imageSmoothingEnabled = this.view.scale < 4;
         ctx.imageSmoothingQuality = 'high';
@@ -628,7 +643,12 @@ export class Player {
     $('brightness').title = `Brightness ${Math.round(v * 100)}% (double-click: 100%)`;
     const l = $('brightLabel'); if (l) l.textContent = Math.round(v * 100) + '%';
     const e = this.engine;
-    if (e && e.isHdr) {
+    if (e && e.hdrScreen) {
+      // HDR screen: the brightness is applied while drawing – instant, nothing to rebuild
+      $('video').style.filter = '';
+      e.setExposure(v);
+      this.dirty = true; this._draw();
+    } else if (e && e.isHdr) {
       const applied = e.exposure || 1;
       $('video').style.filter = !final && Math.abs(v / applied - 1) > 0.01 ? `brightness(${(v / applied).toFixed(3)})` : '';
       if (final) e.setExposure(v);
@@ -911,9 +931,12 @@ export class Player {
 
   async _saveThumb() {
     try {
-      const b = this.engine.bitmap; if (!b) return;
-      const c = document.createElement('canvas'); c.width = 480; c.height = Math.round(480 * b.height / b.width);
+      const b0 = this.engine.bitmap; if (!b0) return;
+      const c = document.createElement('canvas'); c.width = 480; c.height = Math.round(480 * b0.height / b0.width);
+      const b = await drawable(b0, this.engine.hdrOut, c.width, c.height, this.engine.exposure);
+      if (!b) return;
       c.getContext('2d').drawImage(b, 0, 0, c.width, c.height);
+      if (b !== b0) b.close();
       await Store.set('thumb:' + this.p.id, c.toDataURL('image/jpeg', 0.7));
     } catch (e) {}
   }
@@ -934,6 +957,8 @@ export class Player {
     for (const [el, ev, fn, opt] of this.handlers) el.removeEventListener(ev, fn, opt);
     if (this.audio) this.audio.close();
     if (this.engine) this.engine.close();
+    if (this.hdrScreen) { this.hdrScreen.destroy(); this.hdrScreen = null; }
+    $('hdrvideo').classList.add('hidden');
     $('quick').classList.add('hidden');
     $('player').classList.add('hidden');
     $('library').classList.remove('hidden');

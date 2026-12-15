@@ -160,6 +160,7 @@ async function settings() {
         <input id="sToken" type="password" value="${esc(Settings.token)}" placeholder="github_pat_…" autocomplete="off"></label>
       <label class="field">Notes repository<input id="sRepo" value="${esc(Settings.repo)}"></label>
       <label class="field">Frame cache (MB, 0 = automatic)<input id="sCache" type="number" min="0" step="256" value="${Settings.cacheMB}"></label>
+      <label class="field"><span><input id="sHdrOut" type="checkbox" ${Settings.hdrOutput !== 'off' ? 'checked' : ''}> HDR films in real HDR when the screen is in HDR mode (like PotPlayer). Off: tone-mapped like mpv/VLC on an ordinary screen.</span></label>
       <p class="muted small">The token stays in this browser only. ${sync.state === 'error' ? 'Last sync error: ' + esc(sync.detail) : ''}</p>`,
     buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'ok', cls: 'primary' }],
   });
@@ -167,6 +168,7 @@ async function settings() {
   Settings.token = document.getElementById('sToken').value.trim();
   Settings.repo = document.getElementById('sRepo').value.trim() || Settings.repo;
   Settings.cacheMB = +document.getElementById('sCache').value || 0;
+  Settings.hdrOutput = document.getElementById('sHdrOut').checked ? 'auto' : 'off';
   sync.run();
 }
 

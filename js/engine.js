@@ -8,8 +8,9 @@ import { Settings } from './store.js';
 const PAUSED = 'paused', PLAY = 'play', FWD = 'fwd', BACK = 'back';
 
 export class FrameEngine {
-  constructor(media, { budgetBytes, log, onShown, onSharp, targetWidth }) {
+  constructor(media, { budgetBytes, log, onShown, onSharp, targetWidth, hdrScreen }) {
     this.m = media;
+    this.hdrOut = hdrScreen || null; // HDR screen: HDR films stay HDR (hdrout.js)
     this.log = log || (() => {});
     this.onShown = onShown || (() => {});
     this.fps = media.fps;
@@ -118,12 +119,30 @@ export class FrameEngine {
   /** HDR exposure (brightness slider): rebuilds the cached frames, keeping the picture up meanwhile. */
   setExposure(v) {
     this.exposure = v;
+    if (this.hdr && this.hdr === this.hdrOut) return; // applied when drawing: nothing to rebuild
     if (!this.hdr || Math.abs(this.hdr.exposure - v) < 1e-6) return;
     this.hdr.exposure = v;
     const keep = this.shown;
     if (this.placeholder && this.placeholder !== this.cache.get(keep)) this.placeholder.close();
     this.placeholder = this.cache.get(keep) || null;
     for (const [k, b] of this.cache) if (b !== this.placeholder) b.close();
+    this.cache.clear();
+    if (this.sharp) { this.sharp.bmp.close(); this.sharp = null; }
+    this.nextOut = -1; this.cursor = null;
+    if (keep >= 0) this._want(keep, false);
+  }
+
+  /** True when cached frames are HDR for the HDR screen (drawn by the player through hdrout.js). */
+  get hdrScreen() { return this.hdr && this.hdr === this.hdrOut ? this.hdrOut : null; }
+
+  /** HDR output stopped working: rebuild the frames as ordinary tone-mapped pictures. */
+  dropHdrOut(why) {
+    if (!this.hdrOut) return;
+    this.log('screen: HDR output stopped (' + why + ') – HDR films are tone-mapped');
+    const keep = this.shown;
+    this.hdrOut = null; this.hdr = null;
+    if (this.placeholder) { this.placeholder.close(); this.placeholder = null; }
+    for (const b of this.cache.values()) b.close();
     this.cache.clear();
     if (this.sharp) { this.sharp.bmp.close(); this.sharp = null; }
     this.nextOut = -1; this.cursor = null;
@@ -324,6 +343,13 @@ export class FrameEngine {
     const conv = this._hdrConverter(frame);
     if (!conv) return plain();
     const job = (this._hdrChain || Promise.resolve()).then(() => conv.convert(frame, w, h)).catch(e => {
+      if (this.hdr && this.hdr === this.hdrOut) {
+        // HDR output failed: carry on with the ordinary tone-mapped conversion
+        this.log('frames: HDR-screen conversion failed (' + e.message + ')');
+        this.hdrOut = null; this.hdr = null;
+        const c2 = this._hdrConverter(frame);
+        return c2 ? c2.convert(frame, w, h) : plain();
+      }
       if (!this.hdrFailed) this.log('frames: own HDR conversion failed (' + e.message + ') – using the browser\'s');
       this.hdrFailed = true;
       return plain();
@@ -334,6 +360,12 @@ export class FrameEngine {
 
   _hdrConverter(frame) {
     if (this.hdrFailed || !HdrConverter.wants(frame)) return null;
+    if (!this.hdr && this.hdrOut && !this.hdrOut.failed) {
+      this.hdr = this.hdrOut;
+      this.hdr.peak = this.m.hdrPeak || 1000; // for ordinary previews
+      if (this.onHdr) setTimeout(() => this.onHdr(), 0);
+      this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) shown as HDR on this HDR screen`);
+    }
     if (!this.hdr) {
       try {
         this.hdr = new HdrConverter(this.log);

@@ -6,6 +6,7 @@ import { Store } from './store.js';
 import { sync } from './sync.js';
 import { FM, keyFor, idForKey, newProject, projectKeys, fileEntry, sortNotes } from './model.js';
 import { dialog, esc, flash } from './ui.js';
+import { drawable } from './hdrout.js';
 
 async function pickFile() {
   if (window.showOpenFilePicker) {
@@ -91,10 +92,19 @@ export async function openLinkDialog(player, presetPhoneFile = null) {
   const pcUs = () => FM.frameToUs(player.cur, player.fps);
   const phoneFrame = () => Math.max(0, FM.usToFrame(pcUs() + dUs, eng.fps));
   let L, R;
-  const drawLeft = () => { const b = pe.bitmap; if (L && b) { L.width = 640; L.height = Math.round(640 * b.height / b.width); L.getContext('2d').drawImage(b, 0, 0, L.width, L.height); } };
+  // HDR frames kept for an HDR screen are turned into ordinary pictures for these small views
+  const paint = async (cv, b, shape) => {
+    if (!cv || !b) return;
+    const w = 640, h = Math.round(640 * shape.height / shape.width);
+    const d = await drawable(b, pe.hdrOut, w, h, pe.exposure);
+    if (!d) return;
+    cv.width = w; cv.height = h; cv.getContext('2d').drawImage(d, 0, 0, w, h);
+    if (d !== b) d.close();
+  };
+  const drawLeft = () => { const b = pe.bitmap; if (b) paint(L, b, b); };
   function drawRight() {
     const b = flick ? pe.bitmap : eng.bitmap;
-    if (R && b) { const bb = eng.bitmap || b; R.width = 640; R.height = Math.round(640 * bb.height / bb.width); R.getContext('2d').drawImage(b, 0, 0, R.width, R.height); }
+    if (b) paint(R, b, eng.bitmap || b);
     const info = document.getElementById('lkInfo');
     if (info) info.textContent = `Phone frame ${phoneFrame()} (${FM.timecode(phoneFrame(), eng.fps)}) · offset ${(dUs / 1e6).toFixed(3)} s`;
   }

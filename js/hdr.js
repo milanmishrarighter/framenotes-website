@@ -1,4 +1,4 @@
-// HDR (HDR10 / PQ and HLG) on an ordinary (SDR) screen, looking the way mpv and VLC show it.
+// HDR (HDR10 / PQ and HLG) on an ordinary (SDR) screen, looking the way mpv and VLC show it (HDR screens: hdrout.js).
 //   1. picture -> light: the raw 10-bit YCbCr from the decoder (BT.2020, PQ/HLG), or – for frames the
 //      browser won't hand over raw – Chrome's floating-point upload (linear BT.709, 1.0 = 203 nits)
 //   2. exposure (brightness slider) scales the light
@@ -31,6 +31,8 @@ uniform bool fullRange;
 uniform int transfer;      // 1 = PQ, 2 = HLG
 uniform vec4 vis;
 uniform float exposure;
+uniform bool outPQ;        // for the HDR screen (hdrout.js): PQ BT.2020 out instead of the SDR look
+uniform float ditherAmp;   // PQ out into 8 bits: dithered
 
 const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
 vec3 pqEncode(vec3 nits) { vec3 y = pow(max(nits, 0.0) / 10000.0, vec3(m1)); return pow((c1 + c2 * y) / (1.0 + c3 * y), vec3(m2)); }
@@ -66,6 +68,11 @@ void main() {
     nits = max(BT709_TO_2020 * lin, 0.0) * 203.0;
   }
   vec3 e = pqEncode(nits * exposure);
+  if (outPQ) {
+    float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    o = vec4(clamp(e + n * ditherAmp, 0.0, 1.0), 1.0);
+    return;
+  }
   const float N = 65.0;
   o = vec4(texture(LUT, (e.bgr * (N - 1.0) + 0.5) / N).rgb, 1.0);
 }`;
@@ -76,8 +83,9 @@ const RAW = {
 };
 
 export class HdrConverter {
-  constructor(log) {
+  constructor(log, opts) {
     this.log = log || (() => {});
+    this.outPQ = !!(opts && opts.pq);
     this.canvas = new OffscreenCanvas(16, 16);
     const gl = this.canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false });
     if (!gl) throw new Error('WebGL2 not available');
@@ -109,6 +117,8 @@ export class HdrConverter {
     this.lut = gl.createTexture();
     this.lutPeak = 0;
     this.u = u;
+    gl.uniform1i(u('outPQ'), this.outPQ ? 1 : 0);
+    gl.uniform1f(u('ditherAmp'), 0);
     this.exposure = 1;   // brightness slider
     this.peak = 1000;    // the film's peak (nits)
     this.rawFailed = false;
@@ -165,6 +175,7 @@ export class HdrConverter {
 
   /** Loads the libplacebo table for the film's peak (the nearest of 1000/2000/4000/10000 nits). */
   async _loadLut() {
+    if (this.outPQ) return;
     const peaks = [1000, 2000, 4000, 10000];
     const want = peaks.reduce((a, b) => Math.abs(Math.log(b / this.peak)) < Math.abs(Math.log(a / this.peak)) ? b : a);
     if (this.lutPeak === want) return;
@@ -214,7 +225,17 @@ export class HdrConverter {
     const W = outW || frame.displayWidth, H = outH || frame.displayHeight;
     const plan = RAW[frame.format];
     if (this.useRaw == null) await this._choosePath(frame, plan); // uses a small canvas: size it after
-    if (this.canvas.width !== W || this.canvas.height !== H) { this.canvas.width = W; this.canvas.height = H; }
+    if (this.canvas.width !== W || this.canvas.height !== H) {
+      this.canvas.width = W; this.canvas.height = H;
+      if (this.outPQ) {
+        // 16-bit float picture where the browser can (no banding); otherwise 8 bits, dithered
+        let f16 = false;
+        try { if (gl.drawingBufferStorage) { gl.drawingBufferStorage(gl.RGBA16F, W, H); f16 = gl.drawingBufferFormat === gl.RGBA16F; } } catch (e) {}
+        while (gl.getError()) {}
+        gl.uniform1f(this.u('ditherAmp'), f16 ? 0 : 1 / 255);
+        if (this.f16 !== f16) { this.f16 = f16; this.log(`frames: HDR handed over in ${f16 ? '16-bit float' : '8 bits (dithered)'}`); }
+      }
+    }
     let path = 'GPU light levels';
     if (this.useRaw && plan && !this.rawFailed) {
       try { await this._raw(frame, plan); path = 'raw ' + frame.format; }
