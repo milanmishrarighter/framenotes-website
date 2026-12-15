@@ -58,8 +58,9 @@ export class Player {
     const m = this.media;
     const fpsOverride = await Store.get('fps:' + this.fileKey);
     if (fpsOverride) m.fps = fpsOverride;
-    const budget = (Settings.cacheMB || Math.min(4096, (navigator.deviceMemory || 8) * 300)) * 1048576;
-    this.engine = new FrameEngine(m, { budgetBytes: budget, log: s => this.log(s), onShown: f => this._shown(f) });
+    const budget = (Settings.cacheMB || 3072) * 1048576;
+    const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
+    this.engine = new FrameEngine(m, { budgetBytes: budget, targetWidth: stageW, log: s => this.log(s), onShown: f => this._shown(f), onSharp: () => { this.dirty = true; this._draw(); } });
     this.engine.onEnded = () => this.pause();
     this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
     this.audio = new AudioPlayer(m, s => this.log(s));
@@ -210,7 +211,11 @@ export class Player {
     this._raf = requestAnimationFrame(() => {
       this._raf = 0;
       const c = $('video'), ctx = c.getContext('2d');
-      const bmp = this.engine && this.engine.bitmap;
+      const e = this.engine;
+      // zoomed in while paused: the full-size copy of this frame, once it is there
+      const sharp = e && e.sharp && e.sharp.frame === this.cur && this.view.scale > 1.2 ? e.sharp.bmp : null;
+      if (e && !sharp && this.view.scale > 1.2 && !this.playing && !e.scanning) e.requestSharp(this.cur);
+      const bmp = sharp || (e && e.bitmap);
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height);
       if (bmp) {
         const r = this.picRect();

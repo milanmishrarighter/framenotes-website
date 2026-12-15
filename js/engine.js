@@ -8,15 +8,23 @@ import { Settings } from './store.js';
 const PAUSED = 'paused', PLAY = 'play', FWD = 'fwd', BACK = 'back';
 
 export class FrameEngine {
-  constructor(media, { budgetBytes, log, onShown }) {
+  constructor(media, { budgetBytes, log, onShown, onSharp, targetWidth }) {
     this.m = media;
     this.log = log || (() => {});
     this.onShown = onShown || (() => {});
     this.fps = media.fps;
     this.firstPtsUs = media.firstPtsUs;
     this.totalFrames = media.durationUs ? Math.max(1, Math.floor((media.durationUs - this.firstPtsUs) * this.fps / 1e6)) : Infinity;
-    this.frameBytes = media.width * media.height * 4;
-    this.maxFrames = Math.max(24, Math.min(600, Math.floor(budgetBytes / this.frameBytes)));
+    // frames are cached at the size the picture is shown (a 4K frame on a 2K-wide view needs a quarter
+    // of the memory); a full-size copy of the frame on screen is made when zooming in while paused
+    const dw = media.displayWidth || media.width, dh = media.displayHeight || media.height;
+    const tw = Math.min(dw, Math.max(960, Math.round(targetWidth || dw)));
+    this.cacheW = tw; this.cacheH = Math.max(2, Math.round(tw * dh / dw));
+    this.fullW = dw; this.fullH = dh;
+    this.onSharp = onSharp || (() => {});
+    this.sharp = null; this.sharpWant = -1;
+    this.frameBytes = this.cacheW * this.cacheH * 4;
+    this.maxFrames = Math.max(24, Math.min(1500, Math.floor(budgetBytes / this.frameBytes)));
     this.cache = new Map(); // frame -> ImageBitmap
     this.holes = new Set();
     this.failures = new Map();
@@ -38,7 +46,7 @@ export class FrameEngine {
     this._wake = null;
     this.decoder = null;
     this._makeDecoder();
-    this.log(`frames: ${media.decoderConfig.codec} ${media.width}x${media.height}${media.hdr ? ' HDR' : ''}, cache up to ${this.maxFrames} frames`);
+    this.log(`frames: ${media.decoderConfig.codec} ${media.width}x${media.height}${media.hdr ? ' HDR' : ''}, cache up to ${this.maxFrames} frames at ${this.cacheW}x${this.cacheH}`);
     this._loop();
   }
 
@@ -147,6 +155,13 @@ export class FrameEngine {
   _firstMissing(a, b) { for (let x = Math.max(0, a); x <= Math.min(b, this.totalFrames - 1); x++) if (this._missing(x)) return x; return -1; }
   _lastMissing(a, b) { for (let x = Math.min(b, this.totalFrames - 1); x >= Math.max(0, a); x--) if (this._missing(x)) return x; return -1; }
 
+  /** A full-size copy of frame f (for zooming in while paused). */
+  requestSharp(f) {
+    if (this.cacheW >= this.fullW || (this.sharp && this.sharp.frame === f) || this.sharpWant === f) return;
+    this.sharpWant = f;
+    this._signal();
+  }
+
   _choose() {
     const u = this.urgent;
     if (u >= 0) {
@@ -154,8 +169,9 @@ export class FrameEngine {
       else return { lo: this.urgentApprox ? u : Math.max(0, u - 8), hi: u, urgent: true, approx: this.urgentApprox, keepFrom: this.urgentApprox ? u : Math.max(0, u - 8) };
     }
     const f = this.focus, slots = this.maxFrames;
+    if (this.mode === PAUSED && this.sharpWant >= 0 && this.sharpWant === f && this.cache.has(f)) return { lo: f, hi: f, keepFrom: f, sharp: true };
     if (this.mode === PAUSED) {
-      const fwd = Math.min(48, Math.floor(slots / 4)), back = Math.min(240, Math.floor(slots / 2));
+      const fwd = Math.min(120, Math.floor(slots / 4)), back = Math.min(720, Math.floor(slots / 2));
       if (this._missing(f)) return { lo: f, hi: f, keepFrom: f };
       let m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
       m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: f - back };
@@ -198,6 +214,7 @@ export class FrameEngine {
     }
     this.job = job;
     this.jobStored = 0;
+    this.jobSeen = new Set();
     let fedPastHi = 0, eof = false;
     const t0 = performance.now();
     try {
@@ -224,10 +241,17 @@ export class FrameEngine {
     } finally {
       this.job = null;
     }
-    if (!job.approx && !this.cache.has(job.lo) && gen === this.gen) {
-      const n = (this.failures.get(job.lo) || 0) + 1;
-      this.failures.set(job.lo, n);
-      if (eof || n >= 3) { for (let f = job.lo; f <= Math.min(job.hi, this.totalFrames - 1); f++) if (!this.cache.has(f)) this.holes.add(f); }
+    if (job.sharp) { if (this.sharpWant === job.hi && !(this.sharp && this.sharp.frame === job.hi)) this.sharpWant = -1; return; }
+    // only frames the decoder really never produced are skipped from now on (end of file, damaged data);
+    // a frame that came out but wasn't kept (cache full) is simply decoded again when it is needed
+    if (!job.approx && gen === this.gen) {
+      const seen = this.jobSeen || new Set();
+      if (eof) { for (let f = job.lo; f <= Math.min(job.hi, this.totalFrames - 1); f++) if (!seen.has(f) && !this.cache.has(f)) this.holes.add(f); }
+      else if (!seen.has(job.lo) && !this.cache.has(job.lo)) {
+        const n = (this.failures.get(job.lo) || 0) + 1;
+        this.failures.set(job.lo, n);
+        if (n >= 3) { this.holes.add(job.lo); this.log(`frames: frame ${job.lo} can't be decoded – skipped`); }
+      }
     }
     if (job.urgent && this.urgent === job.hi && (this.holes.has(job.hi) || !this.cache.has(job.hi))) {
       if (this.holes.has(job.hi) || eof) { this.urgent = -1; this._urgentStored(this.nearestCached(job.hi - 30, job.hi), true); }
@@ -240,6 +264,18 @@ export class FrameEngine {
     this.lastOut = Math.max(this.lastOut, idx);
     this.nextOut = idx + 1;
     const job = this.job;
+    if (job && this.jobSeen) this.jobSeen.add(idx);
+    if (job && job.sharp && idx === job.hi) {
+      this._toBitmap(frame, true).then(bmp => {
+        frame.close();
+        if (this.closed) { bmp.close(); return; }
+        if (this.sharp) this.sharp.bmp.close();
+        this.sharp = { frame: idx, bmp };
+        this.sharpWant = -1;
+        this.onSharp(idx);
+      }, () => frame.close());
+      return;
+    }
     let want = false;
     if (job) want = (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx)) || (job.approx && !this.storedApprox);
     else want = !this.cache.has(idx) && Math.abs(idx - this.focus) < this.maxFrames / 2;
@@ -258,13 +294,15 @@ export class FrameEngine {
   }
 
   /** HDR frames are converted to normal brightness here; others the browser turns into bitmaps. */
-  _toBitmap(frame) {
+  _toBitmap(frame, full) {
+    const w = full ? this.fullW : this.cacheW, h = full ? this.fullH : this.cacheH;
+    const plain = () => (w === frame.displayWidth && h === frame.displayHeight) ? createImageBitmap(frame) : createImageBitmap(frame, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
     const conv = this._hdrConverter(frame);
-    if (!conv) return createImageBitmap(frame);
-    const job = (this._hdrChain || Promise.resolve()).then(() => conv.convert(frame)).catch(e => {
+    if (!conv) return plain();
+    const job = (this._hdrChain || Promise.resolve()).then(() => conv.convert(frame, w, h)).catch(e => {
       if (!this.hdrFailed) this.log('frames: own HDR conversion failed (' + e.message + ') – using the browser\'s');
       this.hdrFailed = true;
-      return createImageBitmap(frame);
+      return plain();
     });
     this._hdrChain = job.catch(() => {});
     return job;
@@ -376,5 +414,6 @@ export class FrameEngine {
     try { this.decoder.close(); } catch (e) {}
     for (const b of this.cache.values()) b.close();
     this.cache.clear();
+    if (this.sharp) { this.sharp.bmp.close(); this.sharp = null; }
   }
 }
