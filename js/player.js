@@ -38,7 +38,7 @@ export class Player {
   get off() { const f = fileEntry(this.p, this.fileKey); return f ? (f.offsetUs || 0) : 0; }
   get fps() { return this.engine ? this.engine.fps : 24; }
   get playing() { return this.engine && this.engine.playing; }
-  log(s) { console.log(s); (this.logLines = this.logLines || []).push(new Date().toISOString().slice(11, 19) + ' ' + s); }
+  log(s) { console.log(s); if (/^screen:/.test(s)) this.screenNote = s.slice(8); (this.logLines = this.logLines || []).push(new Date().toISOString().slice(11, 19) + ' ' + s); }
 
   // note times (project timeline) <-> this file's frames
   noteStart(n) { return FM.usToFrame(n.startUs + this.off, this.fps); }
@@ -61,12 +61,13 @@ export class Player {
     if (fpsOverride) m.fps = fpsOverride;
     const budget = (Settings.cacheMB || 3072) * 1048576;
     const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
-    // HDR film on a screen in HDR mode: shown in real HDR, like PotPlayer
-    this.hdrScreen = m.hdr && Settings.hdrOutput !== 'off' ? await HdrScreen.create($('hdrvideo'), s => this.log(s)) : null;
-    if (m.hdr && Settings.hdrOutput === 'off') this.log('screen: HDR output switched off in Settings – HDR films are tone-mapped');
+    // screen in HDR mode: HDR films shown in real HDR, like PotPlayer. Set up for every film – many
+    // files only say they are HDR inside the video stream, which shows in the first decoded frame.
+    this.hdrScreen = Settings.hdrOutput !== 'off' ? await HdrScreen.create($('hdrvideo'), s => this.log(s)) : null;
+    if (Settings.hdrOutput === 'off') this.log('screen: HDR output switched off in Settings – HDR films are tone-mapped');
     this.engine = new FrameEngine(m, { budgetBytes: budget, targetWidth: stageW, hdrScreen: this.hdrScreen, log: s => this.log(s), onShown: f => this._shown(f), onSharp: () => { this.dirty = true; this._draw(); } });
     this.engine.exposure = Settings.brightness;
-    this.engine.onHdr = () => this._applyBrightness(Settings.brightness, false); // slider now works inside the HDR conversion
+    this.engine.onHdr = () => { this._applyBrightness(Settings.brightness, false); this._hdrBadge(); }; // slider now works inside the HDR conversion
     this.engine.onEnded = () => this.pause();
     this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
     this.audio = new AudioPlayer(m, s => this.log(s));
@@ -656,6 +657,17 @@ export class Player {
       if (e) e.exposure = v; // used if the film turns out to be HDR
       $('video').style.filter = Math.abs(v - 1) < 0.01 ? '' : `brightness(${v.toFixed(3)})`;
     }
+  }
+
+  /** Shows which way an HDR film is shown; hover for the reason. */
+  _hdrBadge() {
+    const e = this.engine, b = $('hdrBadge');
+    if (!e || !e.isHdr) { b.classList.add('hidden'); return; }
+    const real = !!e.hdrScreen;
+    b.classList.remove('hidden'); b.classList.toggle('real', real);
+    b.textContent = real ? 'HDR ✓ real HDR' : 'HDR → SDR';
+    b.title = (real ? 'This HDR film goes to your HDR screen as real HDR (like PotPlayer).'
+      : 'This HDR film is tone-mapped to an ordinary picture (like mpv/VLC on an SDR screen).') + '\nScreen: ' + (this.screenNote || 'not checked');
   }
 
   _sel() { return this.p.notes.find(x => x.id === this.selId); }

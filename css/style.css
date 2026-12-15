@@ -110,3 +110,5 @@ dialog .kbd td:first-child { font-family: ui-monospace, Menlo, Consolas, monospa
 .bright { display: inline-flex; align-items: center; gap: 4px; }
 .bright input { width: 110px; }
 .bright span.small { width: 36px; text-align: right; }
+.hdrbadge { cursor: help; white-space: nowrap; }
+.hdrbadge.real { border-color: #e8b730; color: #ffd257; }
