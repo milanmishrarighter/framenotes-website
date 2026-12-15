@@ -181,7 +181,22 @@ function browserCheck() {
   if (msgs.length) { $('browserWarn').innerHTML = msgs.map(esc).join('<br>'); $('browserWarn').classList.remove('hidden'); }
 }
 
+/** Shows what this build changed, and loads the newest build if this copy is an older one. */
+async function releaseCheck() {
+  $('releaseText').textContent = window.FN_RELEASE || '';
+  if (!window.FN_VERSION || window.FN_VERSION === 'dev') return;
+  try {
+    const r = await fetch('version.json?_=' + Date.now(), { cache: 'no-store' });
+    const v = await r.json();
+    if (v.version && v.version !== window.FN_VERSION) {
+      const tried = sessionStorage.getItem('fn_upd');
+      if (tried !== v.version) { sessionStorage.setItem('fn_upd', v.version); location.replace(location.pathname + '?v=' + v.version + location.hash); }
+    }
+  } catch (e) {}
+}
+
 function init() {
+  releaseCheck();
   takeTokenFromUrl();
   browserCheck();
   const drop = $('drop');
