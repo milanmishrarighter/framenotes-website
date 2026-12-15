@@ -303,6 +303,11 @@ export class FrameEngine {
 
   _output(frame) {
     const idx = this.frameOf(frame.timestamp);
+    if (!this.frameInfo) {
+      // what the decoder hands over (for picture reports)
+      let cs = null; try { cs = frame.colorSpace && frame.colorSpace.toJSON ? frame.colorSpace.toJSON() : null; } catch (e) {}
+      this.frameInfo = { format: frame.format, colorSpace: cs, codedWidth: frame.codedWidth, codedHeight: frame.codedHeight, displayWidth: frame.displayWidth, displayHeight: frame.displayHeight };
+    }
     if (frame.timestamp < this.keyUs) { frame.close(); return; } // leading frames of an open GOP
     this.lastOut = Math.max(this.lastOut, idx);
     this.nextOut = idx + 1;

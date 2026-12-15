@@ -5,7 +5,7 @@ import { FrameEngine } from './engine.js';
 import { AudioPlayer } from './audio.js';
 import { Subtitles, drawSubtitles, subLabel, subKind } from './subs.js';
 import { Store, Settings } from './store.js';
-import { sync } from './sync.js';
+import { sync, putRepoFile } from './sync.js';
 import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge } from './model.js';
 import { dialog, choose, prompt, flash, esc } from './ui.js';
 import { openLinkDialog } from './link.js';
@@ -927,7 +927,64 @@ export class Player {
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
-      <p class="muted small">${this.logLines ? esc(this.logLines.slice(-12).join('\n')).replace(/\n/g, '<br>') : ''}</p>`, buttons: [{ label: 'Close', value: 'ok' }] });
+      <p class="muted small">${this.logLines ? esc(this.logLines.slice(-12).join('\n')).replace(/\n/g, '<br>') : ''}</p>`,
+      buttons: [{ label: '📤 Send picture report', value: 'report' }, { label: 'Close', value: 'ok', cls: 'primary' }] })
+      .then(v => { if (v === 'report') this.sendReport(); });
+  }
+
+  /**
+   * Picture report: the exact compressed frame (the keyframe at or before this point), the page's
+   * picture of it and the log go to the notes repository (diagnostics/…), so the colours can be
+   * checked against VLC/mpv on the very same frame.
+   */
+  async sendReport() {
+    const m = this.media, e = this.engine;
+    const b64 = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
+    try {
+      if (!Settings.token) throw new Error('No GitHub token – add it in ⚙ Settings');
+      this._loading('Picture report: finding the keyframe…');
+      const cur = await m.videoCursor(e.usOf(this.cur));
+      const key = await cur.next();
+      if (!key) throw new Error('no keyframe found');
+      const keyFrame = e.frameOf(key.ptsUs);
+      this._loading('Picture report: showing frame ' + keyFrame + '…');
+      this.goTo(keyFrame);
+      for (let i = 0; i < 100 && !(e.shown === keyFrame && e.cache.has(keyFrame)); i++) await new Promise(r => setTimeout(r, 100));
+      await new Promise(r => setTimeout(r, 300));
+      const b0 = e.cache.get(keyFrame) || e.bitmap;
+      const pic = await drawable(b0, e.hdrOut, b0.width, b0.height, e.exposure);
+      const c = document.createElement('canvas'); c.width = pic.width; c.height = pic.height;
+      c.getContext('2d').drawImage(pic, 0, 0);
+      if (pic !== b0) pic.close();
+      const png = new Uint8Array(await (await new Promise(r => c.toBlob(r, 'image/png'))).arrayBuffer());
+      let gpu = null;
+      try { const a = navigator.gpu && await navigator.gpu.requestAdapter(); if (a && a.info) gpu = { vendor: a.info.vendor, architecture: a.info.architecture, description: a.info.description }; } catch (x) {}
+      const vt = m.vt;
+      const report = {
+        when: new Date().toISOString(), site: window.FN_VERSION, file: this.file.name, size: this.file.size,
+        frame: keyFrame, ptsUs: key.ptsUs, keyBytes: key.data.length, shownAs: e.cache.has(keyFrame) ? 'cached frame' : 'other frame',
+        media: { kind: m.kind, codec: m.decoderConfig.codec, width: m.width, height: m.height, display: [m.displayWidth, m.displayHeight], fps: m.fps,
+          hdr: m.hdr, colourFrom: m.colourFrom, hdrPeak: m.hdrPeak, track: { codec: vt.codec || vt.codec4, transfer: vt.transfer, primaries: vt.primaries, matrix: vt.matrix, fullRange: vt.fullRange, bitDepth: vt.bitDepth, maxCLL: vt.maxCLL, masteringMax: vt.masteringMax },
+          decoderColorSpace: m.decoderConfig.colorSpace || null },
+        decoderFrame: e.frameInfo || null,
+        picture: { width: c.width, height: c.height, hdrConverter: e.hdr ? (e.hdr === e.hdrOut ? 'HDR screen' : 'tone-mapped') : 'none (browser)', look: e.hdr && e.hdr.look, path: e.hdr && (e.hdr.path || e.hdr.route), useRaw: e.hdr && e.hdr.useRaw, exposure: e.exposure },
+        settings: { hdrLook: Settings.hdrLook, hdrOutput: Settings.hdrOutput, brightness: Settings.brightness },
+        screen: { hdr: matchMedia('(dynamic-range: high)').matches, wideGamut: matchMedia('(color-gamut: p3)').matches, dpr: window.devicePixelRatio, w: screen.width, h: screen.height, colorDepth: screen.colorDepth },
+        browser: navigator.userAgent, gpu,
+        codecPrivate: vt.priv ? b64(vt.priv) : null,
+        log: this.logLines || [],
+      };
+      const dir = 'diagnostics/' + report.when.replace(/[:.]/g, '-');
+      this._loading('Picture report: uploading (' + Math.round(key.data.length / 1024) + ' KB frame)…');
+      await putRepoFile(dir + '/report.json', b64(new TextEncoder().encode(JSON.stringify(report, null, 1))), 'Picture report');
+      await putRepoFile(dir + '/web.png', b64(png), 'Picture report: the page\'s picture');
+      await putRepoFile(dir + '/key.bin', b64(key.data), 'Picture report: the compressed frame');
+      this._loading(null);
+      await dialog({ title: 'Picture report sent ✓', body: `<p>Frame ${keyFrame} (${esc(FM.timecode(keyFrame, this.fps))}) and the log are in your notes repository under <code>${esc(dir)}</code>.</p><p>Tell Claude "report sent". If you can, also send a PotPlayer screenshot of this same frame.</p>`, buttons: [{ label: 'OK', value: 'ok', cls: 'primary' }] });
+    } catch (err) {
+      this._loading(null);
+      await dialog({ title: 'Picture report failed', body: esc(err.message), buttons: [{ label: 'OK', value: 'ok' }] });
+    }
   }
 
   _updateTime() {

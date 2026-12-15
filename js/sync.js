@@ -145,3 +145,8 @@ export class Sync extends EventTarget {
 }
 
 export const sync = new Sync();
+
+/** Puts one file (base64 content) into the notes repository – used for picture reports. */
+export async function putRepoFile(path, b64, message) {
+  return gh(`/repos/${Settings.repo}/contents/${path}`, { method: 'PUT', body: JSON.stringify({ message, content: b64 }) });
+}
