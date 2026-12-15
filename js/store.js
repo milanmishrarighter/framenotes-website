@@ -46,8 +46,11 @@ export const Settings = {
   set token(v) { try { v ? localStorage.setItem('fn_token', v) : localStorage.removeItem('fn_token'); } catch (e) {} },
   get repo() { try { return localStorage.getItem('fn_repo') || 'milanmishrarighter/framenotes-notes'; } catch (e) { return 'milanmishrarighter/framenotes-notes'; } },
   set repo(v) { try { localStorage.setItem('fn_repo', v); } catch (e) {} },
-  /** HDR: light level (nits) shown as full white – lower is brighter. */
-  get hdrWhite() { try { return +(localStorage.getItem('fn_hdr_white') || 100) || 100; } catch (e) { return 100; } },
+  /** HDR: light level (nits) shown as full white – the standard 203; the brightness slider adjusts the view. */
+  get hdrWhite() { return 203; },
+  /** Picture brightness of the player (display only). */
+  get brightness() { try { return +(localStorage.getItem('fn_bright') || 1) || 1; } catch (e) { return 1; } },
+  set brightness(v) { try { localStorage.setItem('fn_bright', String(v)); } catch (e) {} },
   set hdrWhite(v) { try { localStorage.setItem('fn_hdr_white', String(v)); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },

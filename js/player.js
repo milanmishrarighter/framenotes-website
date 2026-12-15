@@ -85,6 +85,7 @@ export class Player {
 
   _shown(f) {
     this.cur = f;
+    this._tlFollow(f);
     if (this.wantFrame === f) this.wantFrame = -1;
     this.dirty = true;
     this._updateTime();
@@ -304,40 +305,111 @@ export class Player {
 
   // ------------------------------------------------------------------ timeline
 
+  // the timeline shows frames tl.start .. tl.start + tl.span (zoomable like an editor's)
+  _tlFix() {
+    const total = Math.max(1, this.engine ? this.engine.totalFrames : 1);
+    if (!this.tl) this.tl = { start: 0, span: total };
+    this.tl.span = Math.max(12, Math.min(total, this.tl.span));
+    this.tl.start = Math.max(0, Math.min(total - this.tl.span, this.tl.start));
+    return total;
+  }
+  get tlZoomed() { return this.tl && this.engine && this.tl.span < this.engine.totalFrames - 0.5; }
+
+  /** Keeps the playhead in view while zoomed: pages along when playing, centres it after a jump. */
+  _tlFollow(f) {
+    if (!this.tlZoomed) return;
+    const { start, span } = this.tl;
+    if (f >= start && f <= start + span) return;
+    this.tl.start = this.playing || this.engine.scanning ? (f >= start + span ? f - span * 0.05 : f - span * 0.95) : f - span / 2;
+    this._tlFix();
+  }
+
   _drawTimeline() {
     const c = $('timeline'), ctx = c.getContext('2d'), d = this.dpr;
     if (!c.width || !this.engine) return;
-    const W = c.width, H = c.height, total = Math.max(1, this.engine.totalFrames), pad = 10 * d;
-    const X = f => pad + (W - 2 * pad) * f / total;
+    const total = this._tlFix();
+    const { start, span } = this.tl;
+    const W = c.width, H = c.height, pad = 10 * d, w = W - 2 * pad;
+    const X = f => pad + w * (f - start) / span;
+    const ppf = w / span; // pixels per frame
     ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = '#23272d'; ctx.fillRect(pad, H * 0.55, W - 2 * pad, 6 * d);
-    // cached frames (where stepping is instant)
-    ctx.fillStyle = 'rgba(64,196,255,.35)';
-    for (const f of this.engine.cache.keys()) ctx.fillRect(X(f), H * 0.55, Math.max(1, X(f + 1) - X(f)), 6 * d);
-    ctx.fillStyle = 'rgba(255,215,64,.25)';
-    if (this.inMark != null || this.outMark != null) { const a = this.inMark ?? this.cur, b = this.outMark ?? this.cur; ctx.fillRect(X(Math.min(a, b)), 0, Math.max(2, X(Math.max(a, b)) - X(Math.min(a, b))), H); }
+    // ruler: frame ticks when close in, time ticks otherwise
+    ctx.font = `${10 * d}px ui-monospace, monospace`;
+    ctx.fillStyle = '#7d848d'; ctx.strokeStyle = '#3a3f47'; ctx.lineWidth = 1;
+    const rulerY = H * 0.62;
+    if (ppf >= 6) {
+      let lab = 1; for (const s of [1, 2, 5, 10, 12, 24, 48, 120, 240]) { lab = s; if (s * ppf >= 46 * d) break; }
+      for (let f = Math.max(0, Math.floor(start)); f <= Math.min(total - 1, start + span); f++) {
+        const x = X(f), big = f % lab === 0;
+        ctx.fillRect(x, rulerY, 1, big ? 9 * d : 4 * d);
+        if (big) ctx.fillText(lab < this.fps ? String(f) : FM.timecode(f, this.fps), x + 2 * d, H - 3 * d);
+      }
+    } else {
+      const pps = ppf * this.fps; // pixels per second
+      let step = 1; for (const s of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]) { step = s; if (s * pps >= 80 * d) break; }
+      const s0 = Math.ceil(start / this.fps / step) * step;
+      for (let t = s0; t * this.fps <= start + span; t += step) {
+        const x = X(t * this.fps);
+        ctx.fillRect(x, rulerY, 1, 7 * d);
+        ctx.fillText(FM.clock(t * 1000), x + 2 * d, H - 3 * d);
+      }
+    }
+    // track + cached frames (where stepping is instant)
+    const trackY = H * 0.42, trackH = 5 * d;
+    ctx.fillStyle = '#23272d'; ctx.fillRect(pad, trackY, w, trackH);
+    ctx.fillStyle = 'rgba(64,196,255,.4)';
+    for (const f of this.engine.cache.keys()) if (f >= start - 1 && f <= start + span) ctx.fillRect(X(f), trackY, Math.max(1, ppf), trackH);
+    // IN / OUT
+    if (this.inMark != null || this.outMark != null) {
+      const a = this.inMark ?? this.cur, b = this.outMark ?? this.cur;
+      ctx.fillStyle = 'rgba(255,215,64,.22)'; ctx.fillRect(X(Math.min(a, b)), 0, Math.max(2, X(Math.max(a, b) + 1) - X(Math.min(a, b))), H);
+    }
+    // notes
     for (const n of this.p.notes) {
       const a = this.noteStart(n), b = this.noteEnd(n);
+      if (b < start - 1 || a > start + span + 1) continue;
       ctx.fillStyle = css(n.color);
-      if (b > a) ctx.fillRect(X(a), H * 0.18, Math.max(2 * d, X(b) - X(a)), 7 * d);
-      else { ctx.beginPath(); ctx.arc(X(a), H * 0.3, (n.id === this.selId ? 5 : 3.5) * d, 0, Math.PI * 2); ctx.fill(); }
+      if (b > a || ppf >= 6) ctx.fillRect(X(a), H * 0.12, Math.max(2 * d, X(b + (ppf >= 6 ? 1 : 0)) - X(a)), 7 * d);
+      else { ctx.beginPath(); ctx.arc(X(a), H * 0.2, (n.id === this.selId ? 5 : 3.5) * d, 0, Math.PI * 2); ctx.fill(); }
     }
+    // playhead: when close in it covers the whole frame cell
     const x = X(this.cur);
-    ctx.fillStyle = '#fff'; ctx.fillRect(x - d, 0, 2 * d, H);
+    ctx.fillStyle = '#fff';
+    if (ppf >= 6) { ctx.globalAlpha = 0.25; ctx.fillRect(x, 0, ppf, H); ctx.globalAlpha = 1; ctx.fillRect(x, 0, 2 * d, H); }
+    else ctx.fillRect(x - d, 0, 2 * d, H);
+    // zoom level / overview of where the view is
+    if (this.tlZoomed) {
+      ctx.fillStyle = 'rgba(255,255,255,.15)'; ctx.fillRect(pad, 0, w, 2 * d);
+      ctx.fillStyle = 'rgba(64,196,255,.9)'; ctx.fillRect(pad + w * start / total, 0, Math.max(3 * d, w * span / total), 2 * d);
+    }
     if (this.hoverX != null) {
       const f = this._timelineFrame(this.hoverX);
       ctx.font = `${11 * d}px ui-monospace, monospace`;
-      const t = FM.timecode(f, this.fps), tw = ctx.measureText(t).width;
+      const t = FM.timecode(f, this.fps) + '  F ' + f, tw = ctx.measureText(t).width;
       const hx = Math.min(W - tw - 6 * d, Math.max(2 * d, this.hoverX * d - tw / 2));
-      ctx.fillStyle = 'rgba(0,0,0,.8)'; ctx.fillRect(hx - 3 * d, H - 15 * d, tw + 6 * d, 14 * d);
-      ctx.fillStyle = '#ddd'; ctx.fillText(t, hx, H - 4 * d);
+      ctx.fillStyle = 'rgba(0,0,0,.85)'; ctx.fillRect(hx - 3 * d, 3 * d, tw + 6 * d, 14 * d);
+      ctx.fillStyle = '#ddd'; ctx.fillText(t, hx, 14 * d);
     }
   }
 
   _timelineFrame(cssX) {
     const c = $('timeline'), pad = 10 * this.dpr;
-    const f = (cssX * this.dpr - pad) / (c.width - 2 * pad);
-    return this.engine.clamp(Math.round(f * this.engine.totalFrames));
+    this._tlFix();
+    const f = this.tl.start + (cssX * this.dpr - pad) / (c.width - 2 * pad) * this.tl.span;
+    return this.engine.clamp(this.tl.span < 200 ? Math.floor(f) : Math.round(f));
+  }
+
+  /** Zoom the timeline around a point (factor < 1 = closer in). */
+  tlZoom(factor, cssX) {
+    const c = $('timeline'), pad = 10 * this.dpr;
+    this._tlFix();
+    const rel = Math.max(0, Math.min(1, (cssX * this.dpr - pad) / (c.width - 2 * pad)));
+    const at = this.tl.start + rel * this.tl.span;
+    this.tl.span *= factor;
+    this._tlFix();
+    this.tl.start = at - rel * this.tl.span;
+    this._tlFix();
+    this._drawTimeline();
   }
 
   // ------------------------------------------------------------------ notes
@@ -524,12 +596,23 @@ export class Player {
     this._on($('bSubs'), 'click', () => this.subsDialog());
     this._on($('bAudio'), 'click', () => this.audioDialog());
     this._on($('volume'), 'input', () => this.audio && this.audio.setVolume(+$('volume').value));
+    this._applyBrightness(Settings.brightness);
+    this._on($('brightness'), 'input', () => { const v = Math.pow(2, +$('brightness').value); Settings.brightness = v; this._applyBrightness(v); });
+    this._on($('brightness'), 'dblclick', () => { Settings.brightness = 1; this._applyBrightness(1); });
     this._on($('bHelp'), 'click', () => this.help());
     this._on($('linkBtn'), 'click', () => (this.onPhoneFile && this.switchToPc && $('linkBtn').textContent.startsWith('🎞')) ? this.switchToPc() : openLinkDialog(this));
     this._on($('sync'), 'click', () => document.getElementById('libSync').click());
     this._bindStage();
     this._bindTimeline();
     this._bindKeys();
+  }
+
+  /** Picture brightness (display only, for any video): 1 = as decoded. */
+  _applyBrightness(v) {
+    $('video').style.filter = Math.abs(v - 1) < 0.01 ? '' : `brightness(${v.toFixed(3)})`;
+    $('brightness').value = String(Math.log2(v));
+    $('brightness').title = `Brightness ${Math.round(v * 100)}% (double-click: 100%)`;
+    const l = $('brightLabel'); if (l) l.textContent = Math.round(v * 100) + '%';
   }
 
   _sel() { return this.p.notes.find(x => x.id === this.selId); }
@@ -619,7 +702,7 @@ export class Player {
 
   _bindTimeline() {
     const t = $('timeline');
-    let scrubbing = false, pending = false, last = -1;
+    let scrubbing = false, panning = null, pending = false, last = -1;
     const seek = async f => {
       last = f;
       if (pending) return;
@@ -627,10 +710,33 @@ export class Player {
       while (true) { const target = last; await this.engine.showApprox(target); if (last === target) break; }
       pending = false;
     };
-    this._on(t, 'pointerdown', e => { if (!this.engine) return; t.setPointerCapture(e.pointerId); scrubbing = true; this._wasPlaying = this.playing; if (this.playing) this.pause(); seek(this._timelineFrame(e.offsetX)); });
-    this._on(t, 'pointermove', e => { this.hoverX = e.offsetX; this._drawTimeline(); if (scrubbing) seek(this._timelineFrame(e.offsetX)); });
+    // wheel: zoom around the cursor; Shift+wheel (or a sideways wheel): move along
+    this._on(t, 'wheel', e => {
+      if (!this.engine) return;
+      e.preventDefault();
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        const dx = e.shiftKey ? e.deltaY : e.deltaX;
+        this._tlFix(); this.tl.start += dx / t.clientWidth * this.tl.span; this._tlFix(); this._drawTimeline();
+      } else this.tlZoom(Math.pow(1.0025, e.deltaY), e.offsetX);
+    }, { passive: false });
+    this._on(t, 'dblclick', () => { this.tl = null; this._drawTimeline(); });
+    this._on(t, 'pointerdown', e => {
+      if (!this.engine) return;
+      t.setPointerCapture(e.pointerId);
+      // the ruler (lower part) pans when zoomed in; the rest scrubs
+      if (this.tlZoomed && e.offsetY > t.clientHeight * 0.6) { panning = { x: e.offsetX, start: this.tl.start }; return; }
+      scrubbing = true; this._wasPlaying = this.playing; if (this.playing) this.pause();
+      seek(this._timelineFrame(e.offsetX));
+    });
+    this._on(t, 'pointermove', e => {
+      this.hoverX = e.offsetX;
+      if (panning) { this.tl.start = panning.start - (e.offsetX - panning.x) / t.clientWidth * this.tl.span; this._tlFix(); }
+      this._drawTimeline();
+      if (scrubbing) seek(this._timelineFrame(e.offsetX));
+    });
     this._on(t, 'pointerleave', () => { this.hoverX = null; this._drawTimeline(); });
     this._on(t, 'pointerup', async e => {
+      if (panning) { panning = null; return; }
       if (!scrubbing) return;
       scrubbing = false;
       const f = this._timelineFrame(e.offsetX);

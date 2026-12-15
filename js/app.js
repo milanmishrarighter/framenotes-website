@@ -159,7 +159,6 @@ async function settings() {
     body: `<label class="field">GitHub token (fine-grained, Contents: read and write on the notes repo)
         <input id="sToken" type="password" value="${esc(Settings.token)}" placeholder="github_pat_…" autocomplete="off"></label>
       <label class="field">Notes repository<input id="sRepo" value="${esc(Settings.repo)}"></label>
-      <label class="field">HDR brightness – light level shown as white (nits; 100 is standard, lower = brighter, e.g. 80)<input id="sHdr" type="number" min="40" max="400" step="10" value="${Settings.hdrWhite}"></label>
       <label class="field">Frame cache (MB, 0 = automatic)<input id="sCache" type="number" min="0" step="256" value="${Settings.cacheMB}"></label>
       <p class="muted small">The token stays in this browser only. ${sync.state === 'error' ? 'Last sync error: ' + esc(sync.detail) : ''}</p>`,
     buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'ok', cls: 'primary' }],
@@ -168,7 +167,6 @@ async function settings() {
   Settings.token = document.getElementById('sToken').value.trim();
   Settings.repo = document.getElementById('sRepo').value.trim() || Settings.repo;
   Settings.cacheMB = +document.getElementById('sCache').value || 0;
-  Settings.hdrWhite = Math.max(40, Math.min(400, +document.getElementById('sHdr').value || 100));
   sync.run();
 }
 
