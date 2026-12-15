@@ -173,15 +173,20 @@ export class FrameEngine {
     if (this.mode === PAUSED) {
       const fwd = Math.min(120, Math.floor(slots / 4)), back = Math.min(720, Math.floor(slots / 2));
       if (this._missing(f)) return { lo: f, hi: f, keepFrom: f };
-      let m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
-      m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: f - back };
+      // a second ahead, then the stretch behind (so holding ← works right away), then further ahead
+      const near = Math.min(fwd, Math.round(this.fps));
+      let m = this._firstMissing(f + 1, f + near); if (m >= 0) return { lo: m, hi: f + near, keepFrom: m };
+      m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: Math.max(f - back, m - 200) };
+      m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
     } else if (this.mode === PLAY || this.mode === FWD) {
       const ahead = Math.min(96, Math.floor(slots / 2));
       const m = this._firstMissing(f, f + ahead); if (m >= 0) return { lo: m, hi: f + ahead, keepFrom: m };
     } else if (this.mode === BACK) {
       const behind = Math.max(16, Math.floor(slots * 0.6));
       const hi = this._lastMissing(f - behind, f);
-      if (hi >= 0) { const chunk = hi >= f - 2 ? 8 : Math.max(24, behind >> 1); return { lo: Math.max(f - behind, hi - chunk + 1, 0), hi, keepFrom: f - behind }; }
+      // nearest frames first: the decoder only goes forwards, so a big chunk would deliver the frame
+      // needed next last of all
+      if (hi >= 0) { const chunk = hi >= f - 2 * this.fps ? Math.max(8, Math.round(this.fps / 2)) : Math.round(this.fps * 2); return { lo: Math.max(f - behind, hi - chunk + 1, 0), hi, keepFrom: Math.max(f - behind, hi - chunk * 4) }; }
     }
     return null;
   }
@@ -351,6 +356,7 @@ export class FrameEngine {
     this.scanSpeed = speed;
     this.scanStart = performance.now();
     this.scanStalled = 0;
+    this.scanDue = null;
     this.lastTick = this.scanStart;
     this.focus = this.scanFrom;
     this.gen++; this._signal();
@@ -396,16 +402,25 @@ export class FrameEngine {
     if (target >= this.totalFrames - 1 && this.shown >= this.totalFrames - 1 && this.onEnded) this.onEnded();
   }
 
+  /**
+   * Press-and-hold: exactly one frame at a time, never skipping. Each next frame is due one frame
+   * interval after the previous one; if the decoder (or the computer) can't keep up, the hold simply
+   * runs slower instead of jumping ahead to catch up.
+   */
   _scanTick(now, dir) {
     const cur = this.shown, next = cur + dir;
     if (next < 0 || next >= this.totalFrames) return;
-    if (!this.cache.has(next)) { this.scanStalled += now - this.lastTick; if (this.focus !== cur) { this.focus = cur; this._signal(); } return; }
-    const elapsed = (now - this.scanStart - this.scanStalled) / 1000 * this.scanSpeed;
-    const target = this.scanFrom + dir * Math.floor(elapsed * this.fps);
-    if ((target - cur) * dir <= 0) return;
-    let f = cur;
-    while ((target - f) * dir > 0 && this.cache.has(f + dir)) f += dir;
-    if (f !== cur) { this.showNow(f); this.focus = f; this._signal(); }
+    if (this.focus !== cur) { this.focus = cur; this._signal(); }
+    const interval = 1000 / (this.fps * (this.scanSpeed || 1));
+    if (this.scanDue == null) this.scanDue = this.scanStart + interval;
+    if (now < this.scanDue - 2) return;
+    if (!this.cache.has(next)) return; // decoder behind: wait for the frame
+    this.showNow(next);
+    this.focus = next;
+    this._signal();
+    // the next frame is due one interval later – but never earlier than half an interval from now,
+    // so a late frame isn't followed by a burst
+    this.scanDue = Math.max(this.scanDue + interval, now + interval * 0.5);
   }
 
   close() {
