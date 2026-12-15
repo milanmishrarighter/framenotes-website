@@ -46,6 +46,9 @@ export const Settings = {
   set token(v) { try { v ? localStorage.setItem('fn_token', v) : localStorage.removeItem('fn_token'); } catch (e) {} },
   get repo() { try { return localStorage.getItem('fn_repo') || 'milanmishrarighter/framenotes-notes'; } catch (e) { return 'milanmishrarighter/framenotes-notes'; } },
   set repo(v) { try { localStorage.setItem('fn_repo', v); } catch (e) {} },
+  /** HDR: light level (nits) shown as full white – lower is brighter. */
+  get hdrWhite() { try { return +(localStorage.getItem('fn_hdr_white') || 100) || 100; } catch (e) { return 100; } },
+  set hdrWhite(v) { try { localStorage.setItem('fn_hdr_white', String(v)); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
 };

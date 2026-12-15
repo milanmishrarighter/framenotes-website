@@ -2,6 +2,9 @@
 // the browser's hardware decoder (WebCodecs) fills a frame cache around the current frame, in the
 // direction you are heading; what is on screen is always a cached frame, in every mode.
 
+import { HdrConverter } from './hdr.js';
+import { Settings } from './store.js';
+
 const PAUSED = 'paused', PLAY = 'play', FWD = 'fwd', BACK = 'back';
 
 export class FrameEngine {
@@ -243,7 +246,7 @@ export class FrameEngine {
     if (!want) { frame.close(); return; }
     if (job && job.approx) this.storedApprox = true;
     this.pendingBitmaps++;
-    createImageBitmap(frame).then(bmp => {
+    this._toBitmap(frame).then(bmp => {
       frame.close();
       this.pendingBitmaps--;
       if (this.closed) { bmp.close(); return; }
@@ -252,6 +255,31 @@ export class FrameEngine {
         else if (this.mode === PAUSED && idx === this.focus && this.shown !== idx && this.urgent < 0) this.showNow(idx);
       }
     }, () => { frame.close(); this.pendingBitmaps--; });
+  }
+
+  /** HDR frames are converted to normal brightness here; others the browser turns into bitmaps. */
+  _toBitmap(frame) {
+    const conv = this._hdrConverter(frame);
+    if (!conv) return createImageBitmap(frame);
+    const job = (this._hdrChain || Promise.resolve()).then(() => conv.convert(frame)).catch(e => {
+      if (!this.hdrFailed) this.log('frames: own HDR conversion failed (' + e.message + ') – using the browser\'s');
+      this.hdrFailed = true;
+      return createImageBitmap(frame);
+    });
+    this._hdrChain = job.catch(() => {});
+    return job;
+  }
+
+  _hdrConverter(frame) {
+    if (this.hdrFailed || !HdrConverter.wants(frame)) return null;
+    if (!this.hdr) {
+      try {
+        this.hdr = new HdrConverter(this.log);
+        this.hdr.refWhite = Settings.hdrWhite;
+        this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) converted by the page, white = ${Settings.hdrWhite} nits`);
+      } catch (e) { this.log('frames: HDR conversion unavailable (' + e.message + ')'); this.hdrFailed = true; return null; }
+    }
+    return this.hdr;
   }
 
   // ------------------------------------------------------------------ playing & scanning
