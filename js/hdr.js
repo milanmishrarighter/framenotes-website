@@ -1,16 +1,12 @@
-// HDR (HDR10 / PQ and HLG) on an ordinary (SDR) screen, the way video players such as mpv, madVR and
-// PotPlayer do it:
-//   1. picture -> real light levels (nits)
-//        best: the raw 10-bit YCbCr from the decoder -> BT.2020 RGB -> PQ / HLG decoding
-//        fallback (frames the browser won't hand over raw, e.g. some hardware-decoded ones): Chrome's
-//        floating-point texture upload, which gives extended linear BT.709 with 1.0 = 203 nits
-//   2. exposure: reference white (203 nits, ITU-R BT.2408) / brightness slider = SDR white
-//   3. highlights: ITU-R BT.2390 EETF roll-off in the PQ domain, from the film's own peak brightness
-//      (MaxCLL / mastering display metadata, 1000 nits if unknown) down to SDR white, applied to the
-//      brightest channel so hues stay the same
-//   4. colours: BT.2020 -> BT.709; colours outside BT.709 are desaturated towards their own
-//      luminance (hue kept) instead of being clipped channel by channel
-//   5. sRGB encoding for the screen
+// HDR (HDR10 / PQ and HLG) on an ordinary (SDR) screen, looking the way mpv and VLC show it.
+//   1. picture -> light: the raw 10-bit YCbCr from the decoder (BT.2020, PQ/HLG), or – for frames the
+//      browser won't hand over raw – Chrome's floating-point upload (linear BT.709, 1.0 = 203 nits)
+//   2. exposure (brightness slider) scales the light
+//   3. a 65x65x65 lookup table made with libplacebo – the renderer of mpv and VLC – does the tone
+//      mapping, gamut mapping and sRGB encoding exactly as those players do (default settings, the
+//      film's peak from its metadata: tables for 1000 / 2000 / 4000 / 10000 nits; dynamic peak
+//      detection, contrast recovery and dithering off). The tables are in /luts, made by
+//      tools/make_hdr_luts.sh.
 
 const VS = `#version 300 es
 in vec2 p;
@@ -20,6 +16,7 @@ void main() { uv = p * 0.5 + 0.5; uv.y = 1.0 - uv.y; gl_Position = vec4(p, 0.0, 
 const FS = `#version 300 es
 precision highp float;
 precision highp usampler2D;
+precision highp sampler3D;
 in vec2 uv;
 out vec4 o;
 uniform int srcMode;       // 0 = raw YCbCr planes, 1 = browser float texture (linear BT.709, 1.0 = 203 nits)
@@ -27,18 +24,17 @@ uniform usampler2D Y;
 uniform usampler2D U;
 uniform usampler2D V;
 uniform sampler2D F;
+uniform sampler3D LUT;     // PQ-encoded BT.2020 RGB -> display sRGB
 uniform int uvInterleaved;
 uniform float maxv;
 uniform bool fullRange;
 uniform int transfer;      // 1 = PQ, 2 = HLG
-uniform vec4 vis;          // visible rect (luma pixels)
-uniform float white;       // nits shown as SDR white (203 / brightness)
-uniform float peak;        // the film's peak brightness (nits)
+uniform vec4 vis;
+uniform float exposure;
 
 const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
-float pqEncode(float nits) { float y = pow(max(nits, 0.0) / 10000.0, m1); return pow((c1 + c2 * y) / (1.0 + c3 * y), m2); }
-float pqDecode(float e) { float p = pow(clamp(e, 0.0, 1.0), 1.0 / m2); return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1); }
-vec3 pqDecode3(vec3 e) { return vec3(pqDecode(e.r), pqDecode(e.g), pqDecode(e.b)); }
+vec3 pqEncode(vec3 nits) { vec3 y = pow(max(nits, 0.0) / 10000.0, vec3(m1)); return pow((c1 + c2 * y) / (1.0 + c3 * y), vec3(m2)); }
+vec3 pqDecode(vec3 e) { vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2)); return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1)); }
 vec3 hlgToNits(vec3 e) {
   e = clamp(e, 0.0, 1.0);
   const float a = 0.17883277, b = 0.28466892, c = 0.55991073;
@@ -48,42 +44,10 @@ vec3 hlgToNits(vec3 e) {
   float y = dot(s, vec3(0.2627, 0.6780, 0.0593));
   return 1000.0 * s * pow(max(y, 1e-6), 0.2);
 }
-
-// ITU-R BT.2390 EETF: maps source light (nits) so that 'peak' lands on 'white', in the PQ domain
-float eetf(float nits) {
-  float srcMax = pqEncode(peak);
-  float e = pqEncode(nits) / srcMax;
-  float maxLum = pqEncode(white) / srcMax;
-  if (maxLum >= 1.0) return nits; // nothing in the film is brighter than SDR white
-  float ks = 1.5 * maxLum - 0.5;
-  if (e > ks) {
-    float t = (e - ks) / (1.0 - ks), t2 = t * t, t3 = t2 * t;
-    e = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks) + (-2.0 * t3 + 3.0 * t2) * maxLum;
-  }
-  return pqDecode(min(e, 1.0) * srcMax);
-}
-
-vec3 toneMap(vec3 nits) {
-  float m = max(max(nits.r, nits.g), nits.b);
-  if (m <= 0.0) return vec3(0.0);
-  return nits * (eetf(m) / m);
-}
-
-vec3 gamutClip(vec3 c) { // out-of-gamut: desaturate towards luminance, keeping the hue
-  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float lo = min(min(c.r, c.g), c.b);
-  if (lo < 0.0 && y > 0.0) c = y + (c - y) * (y / (y - lo));
-  float hi = max(max(c.r, c.g), c.b);
-  if (hi > 1.0) c /= hi;
-  return max(c, 0.0);
-}
-
-vec3 srgbEncode(vec3 x) { return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x)); }
-
-const mat3 BT2020_TO_709 = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187);
+const mat3 BT709_TO_2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
 
 void main() {
-  vec3 lin709;
+  vec3 nits; // BT.2020 light
   if (srcMode == 0) {
     ivec2 pc = min(ivec2(vis.xy + uv * vis.zw), textureSize(Y, 0) - 1);
     ivec2 cc = min(pc / 2, textureSize(U, 0) - 1);
@@ -93,18 +57,17 @@ void main() {
     else { cb = float(texelFetch(U, cc, 0).r) / maxv; cr = float(texelFetch(V, cc, 0).r) / maxv; }
     if (!fullRange) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); cb = (cb - 128.0 / 255.0) * (255.0 / 224.0); cr = (cr - 128.0 / 255.0) * (255.0 / 224.0); }
     else { cb -= 0.5; cr -= 0.5; }
-    vec3 e = clamp(vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb), 0.0, 1.0); // BT.2020 NCL
-    vec3 nits2020 = transfer == 2 ? hlgToNits(e) : pqDecode3(e);
-    lin709 = BT2020_TO_709 * (toneMap(nits2020) / white);
+    vec3 e = clamp(vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb), 0.0, 1.0);
+    nits = transfer == 2 ? hlgToNits(e) : pqDecode(e);
   } else {
     vec3 v = texture(F, uv).rgb;
     vec3 a = abs(v);
     vec3 lin = sign(v) * mix(a / 12.92, pow((a + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), a));
-    vec3 nits = lin * 203.0;
-    float m = max(max(nits.r, nits.g), nits.b);
-    lin709 = (m > 0.0 ? nits * (eetf(m) / m) : vec3(0.0)) / white;
+    nits = max(BT709_TO_2020 * lin, 0.0) * 203.0;
   }
-  o = vec4(srgbEncode(gamutClip(lin709)), 1.0);
+  vec3 e = pqEncode(nits * exposure);
+  const float N = 65.0;
+  o = vec4(texture(LUT, (e.bgr * (N - 1.0) + 0.5) / N).rgb, 1.0);
 }`;
 
 const RAW = {
@@ -142,7 +105,9 @@ export class HdrConverter {
       return t;
     });
     const u = n => gl.getUniformLocation(pr, n);
-    gl.uniform1i(u('Y'), 0); gl.uniform1i(u('U'), 1); gl.uniform1i(u('V'), 2); gl.uniform1i(u('F'), 3);
+    gl.uniform1i(u('Y'), 0); gl.uniform1i(u('U'), 1); gl.uniform1i(u('V'), 2); gl.uniform1i(u('F'), 3); gl.uniform1i(u('LUT'), 4);
+    this.lut = gl.createTexture();
+    this.lutPeak = 0;
     this.u = u;
     this.exposure = 1;   // brightness slider
     this.peak = 1000;    // the film's peak (nits)
@@ -198,21 +163,66 @@ export class HdrConverter {
     gl.uniform1i(this.u('srcMode'), 1);
   }
 
+  /** Loads the libplacebo table for the film's peak (the nearest of 1000/2000/4000/10000 nits). */
+  async _loadLut() {
+    const peaks = [1000, 2000, 4000, 10000];
+    const want = peaks.reduce((a, b) => Math.abs(Math.log(b / this.peak)) < Math.abs(Math.log(a / this.peak)) ? b : a);
+    if (this.lutPeak === want) return;
+    if (!this._lutLoading || this._lutFor !== want) {
+      this._lutFor = want;
+      this._lutLoading = fetch(new URL(`../luts/hdr_${want}.bin`, import.meta.url)).then(r => { if (!r.ok) throw new Error('HDR table ' + r.status); return r.arrayBuffer(); });
+    }
+    const data = new Uint8Array(await this._lutLoading);
+    const gl = this.gl, N = 65;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_3D, this.lut);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, N, N, N, 0, gl.RGB, gl.UNSIGNED_BYTE, data);
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, p, gl.LINEAR);
+    for (const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, w, gl.CLAMP_TO_EDGE);
+    this.lutPeak = want;
+    this.log(`frames: HDR look from libplacebo (as mpv/VLC), table for ${want} nits (film peak ${this.peak})`);
+  }
+
+  /**
+   * Once per film: the GPU route (no copying, fast enough for 4K playback) is used if it gives the
+   * same picture as the raw pixels; if the browser altered the light levels, the raw pixels are used.
+   */
+  async _choosePath(frame, plan) {
+    this.useRaw = false;
+    if (!plan) { this.log('frames: raw HDR pixels not offered by the browser – using GPU light levels'); return; }
+    try {
+      const gl = this.gl, w = 192, h = 108;
+      if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+      gl.viewport(0, 0, w, h);
+      gl.uniform1i(this.u('transfer'), frame.colorSpace.transfer === 'hlg' ? 2 : 1);
+      gl.uniform1f(this.u('exposure'), 1);
+      const read = () => { const px = new Uint8Array(w * h * 4); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px); return px; };
+      await this._raw(frame, plan); const a = read();
+      this._float(frame); const b = read();
+      let d = 0; for (let i = 0; i < a.length; i += 4) d += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      d /= (a.length / 4) * 3;
+      this.useRaw = d > 4;
+      this.log(`frames: raw and GPU HDR light levels differ by ${d.toFixed(1)}/255 – using ${this.useRaw ? 'the raw pixels' : 'the GPU route'}`);
+    } catch (e) { this.useRaw = false; this.log('frames: HDR route check failed (' + e.message + ')'); }
+  }
+
   /** Converts an HDR VideoFrame to an SDR ImageBitmap of outW x outH (the frame is not closed). */
   async convert(frame, outW, outH) {
+    await this._loadLut();
     const gl = this.gl;
     const W = outW || frame.displayWidth, H = outH || frame.displayHeight;
-    if (this.canvas.width !== W || this.canvas.height !== H) { this.canvas.width = W; this.canvas.height = H; }
     const plan = RAW[frame.format];
-    let path = 'browser light levels';
-    if (plan && !this.rawFailed) {
+    if (this.useRaw == null) await this._choosePath(frame, plan); // uses a small canvas: size it after
+    if (this.canvas.width !== W || this.canvas.height !== H) { this.canvas.width = W; this.canvas.height = H; }
+    let path = 'GPU light levels';
+    if (this.useRaw && plan && !this.rawFailed) {
       try { await this._raw(frame, plan); path = 'raw ' + frame.format; }
       catch (e) { this.rawFailed = true; this.log('frames: raw HDR pixels unavailable (' + e.message + ')'); this._float(frame); }
     } else this._float(frame);
-    if (path !== this.path) { this.path = path; this.log(`frames: HDR conversion from ${path} (frame format ${frame.format}), film peak ${this.peak} nits`); }
+    if (path !== this.path) { this.path = path; this.log(`frames: HDR light read from ${path} (frame format ${frame.format})`); }
     gl.uniform1i(this.u('transfer'), frame.colorSpace.transfer === 'hlg' ? 2 : 1);
-    gl.uniform1f(this.u('white'), 203 / this.exposure);
-    gl.uniform1f(this.u('peak'), Math.max(this.peak, 203 / this.exposure + 1));
+    gl.uniform1f(this.u('exposure'), this.exposure);
     gl.viewport(0, 0, W, H);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return this.canvas.transferToImageBitmap();

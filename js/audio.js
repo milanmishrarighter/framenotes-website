@@ -6,7 +6,13 @@ const ffWaiters = new Map();
 function ffmpegDecode(format, data) {
   if (!ffWorker) {
     ffWorker = new Worker(new URL('./ffworker.js', import.meta.url));
-    ffWorker.onmessage = e => { const w = ffWaiters.get(e.data.id); ffWaiters.delete(e.data.id); if (w) e.data.error ? w.reject(new Error(e.data.error)) : w.resolve(new Float32Array(e.data.pcm)); };
+    ffWorker.onmessage = e => {
+      const w = ffWaiters.get(e.data.id); ffWaiters.delete(e.data.id);
+      if (!w) return;
+      if (e.data.error) w.reject(new Error(e.data.error));
+      else if (!e.data.pcm.byteLength && e.data.log) w.reject(new Error('FFmpeg: ' + e.data.log));
+      else w.resolve(new Float32Array(e.data.pcm));
+    };
   }
   const id = ++ffSeq;
   return new Promise((resolve, reject) => { ffWaiters.set(id, { resolve, reject }); ffWorker.postMessage({ id, format, data }, [data.buffer]); });
@@ -75,7 +81,9 @@ export class AudioPlayer {
         this.decoder.configure(how.webcodecs);
         this.needReset = false;
       }
+      let firstTs = null;
       this._out = d => {
+        if (firstTs == null) firstTs = d.timestamp;
         rate = d.sampleRate;
         const ch = [];
         for (let i = 0; i < d.numberOfChannels; i++) { const a = new Float32Array(d.numberOfFrames); d.copyTo(a, { planeIndex: i, format: 'f32-planar' }); ch.push(a); }
@@ -87,7 +95,7 @@ export class AudioPlayer {
       const n = planesOut.reduce((a, c) => a + c[0].length, 0);
       const L = new Float32Array(n), R = new Float32Array(n);
       let o = 0; for (const [l, r] of planesOut) { L.set(l, o); R.set(r, o); o += l.length; }
-      return { startUs, rate, L, R };
+      return { startUs: firstTs != null ? firstTs : startUs, rate, L, R };
     }
     if (how.ffmpeg && how.ffmpeg !== 'aac-raw') {
       const total = packets.reduce((a, p) => a + p.data.length, 0);
@@ -97,7 +105,11 @@ export class AudioPlayer {
       const n = pcm.length >> 1;
       const L = new Float32Array(n), R = new Float32Array(n);
       for (let i = 0; i < n; i++) { L[i] = pcm[2 * i]; R[i] = pcm[2 * i + 1]; }
-      return { startUs, rate: 48000, L, R };
+      // the decoder may skip frames before its first sync point, so time the sound from its end
+      const last = packets[packets.length - 1];
+      const step = packets.length > 1 ? (last.ptsUs - packets[0].ptsUs) / (packets.length - 1) : 0;
+      const endUs = last.ptsUs + (last.durUs || step);
+      return { startUs: Math.min(startUs + 1e6, endUs - n * 1e6 / 48000), rate: 48000, L, R };
     }
     if (how.pcm) {
       const t = this.track.track, ch = t.channels || 2, bits = how.pcm.bits, bps = bits / 8;
@@ -141,22 +153,37 @@ export class AudioPlayer {
     this.started = false;
     this.mediaStartUs = fromUs;
     this.needReset = true;
-    let nextUs = fromUs, lastPts = -Infinity, scheduledUntil = fromUs;
+    // formats decoded by FFmpeg in pieces (TrueHD, DTS…) need a little of the previous piece to find
+    // their sync point again; that overlap is decoded and then trimmed off
+    await this._webcodecsOk();
+    if (gen !== this.gen) return;
+    const overlapUs = this.wc ? 0 : 400000;
+    let nextUs = fromUs, lastPts = -Infinity, scheduledUntil = fromUs, tail = [], failures = 0;
     while (gen === this.gen) {
       const now = this.clock();
       if (this.started && scheduledUntil - now > 3e6) { await new Promise(r => setTimeout(r, 150)); continue; }
-      const chunkMs = this.started ? 2500 : 700; // a short first chunk: sound starts sooner
-      let packets;
-      try { packets = (await this.m.audioPackets(this.track.id, nextUs, nextUs + chunkMs * 1000)).filter(p => p.ptsUs > lastPts); }
-      catch (e) { this.log('sound: read failed ' + e.message); return; }
+      const chunkMs = this.started ? 2500 : 700; // a short first piece: sound starts sooner
+      let fresh;
+      try { fresh = (await this.m.audioPackets(this.track.id, nextUs, nextUs + chunkMs * 1000)).filter(p => p.ptsUs > lastPts); }
+      catch (e) { this.log('sound: read failed ' + e.message); await new Promise(r => setTimeout(r, 300)); continue; }
       if (gen !== this.gen) return;
-      if (!packets.length) { if (nextUs >= this.m.durationUs) return; nextUs += chunkMs * 1000; continue; }
-      lastPts = packets[packets.length - 1].ptsUs;
+      if (!fresh.length) { if (nextUs >= this.m.durationUs) return; nextUs += chunkMs * 1000; continue; }
+      const firstNew = fresh[0].ptsUs;
+      lastPts = fresh[fresh.length - 1].ptsUs;
+      const packets = overlapUs ? [...tail, ...fresh] : fresh;
+      tail = overlapUs ? packets.filter(p => p.ptsUs >= lastPts - overlapUs) : [];
+      nextUs = lastPts + 1;
       let pcm;
-      try { pcm = await this._decode(packets); } catch (e) { this.log('sound: ' + e.message); this.track = null; return; }
+      try { pcm = await this._decode(packets); failures = 0; }
+      catch (e) {
+        // one bad piece must not silence the rest of the film: skip it and carry on
+        this.log('sound: a piece could not be decoded (' + e.message + ')');
+        if (++failures >= 8) { this.log('sound: giving up on this track'); return; }
+        continue;
+      }
       if (gen !== this.gen) return;
       const n = pcm.L.length;
-      if (!n) { nextUs = lastPts + 1; continue; }
+      if (!n) continue;
       const buf = this.ctx.createBuffer(2, n, pcm.rate);
       buf.copyToChannel(pcm.L, 0); buf.copyToChannel(pcm.R, 1);
       const chunkEndUs = pcm.startUs + n * 1e6 / pcm.rate;
@@ -166,20 +193,21 @@ export class AudioPlayer {
         this.startCtx = this.ctx.currentTime + 0.06;
         this.started = true;
       }
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-      src.playbackRate.value = rate;
-      src.connect(this.gain);
-      let when = this.startCtx + (pcm.startUs - this.mediaStartUs) / 1e6 / rate;
-      let offset = 0;
-      if (pcm.startUs < this.mediaStartUs) { offset = (this.mediaStartUs - pcm.startUs) / 1e6; when = this.startCtx; }
+      const segStart = Math.max(pcm.startUs, this.mediaStartUs, overlapUs ? firstNew : -Infinity, scheduledUntil > fromUs ? scheduledUntil - 2000 : -Infinity);
+      let offset = (segStart - pcm.startUs) / 1e6;
+      let when = this.startCtx + (segStart - this.mediaStartUs) / 1e6 / rate;
       const ahead = this.ctx.currentTime;
       if (when < ahead) { offset += (ahead - when) * rate; when = ahead; }
-      if (offset < buf.duration) src.start(when, offset);
-      this.sources.push(src);
-      src.onended = () => { const i = this.sources.indexOf(src); if (i >= 0) this.sources.splice(i, 1); };
-      scheduledUntil = chunkEndUs;
-      nextUs = lastPts + 1;
+      if (offset < buf.duration) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.value = rate;
+        src.connect(this.gain);
+        src.start(when, offset);
+        this.sources.push(src);
+        src.onended = () => { const i = this.sources.indexOf(src); if (i >= 0) this.sources.splice(i, 1); };
+      }
+      scheduledUntil = Math.max(scheduledUntil, chunkEndUs);
     }
   }
 

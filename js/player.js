@@ -66,6 +66,8 @@ export class Player {
     this.engine.onEnded = () => this.pause();
     this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
     this.audio = new AudioPlayer(m, s => this.log(s));
+    const savedAudio = await Store.get('audiosel:' + this.fileKey);
+    if (savedAudio != null && m.audioTracks.some(t => t.id === savedAudio) && (!this.audio.track || this.audio.track.id !== savedAudio)) this.audio.select(savedAudio);
     this.audio.warmUp();
     this.subs = new Subtitles(m, this.fileKey, s => this.log(s), () => { this.subMs = -1; this._updateSub(); });
     this.subs.restore();
@@ -607,6 +609,7 @@ export class Player {
     this._on($('brightness'), 'input', () => this._applyBrightness(Math.pow(2, +$('brightness').value), false));
     this._on($('brightness'), 'change', () => this._applyBrightness(Math.pow(2, +$('brightness').value), true));
     this._on($('brightness'), 'dblclick', () => this._applyBrightness(1, true));
+    this._on($('bResetLook'), 'click', () => { this._applyBrightness(1, true); flash('Picture reset to default'); });
     this._on($('bHelp'), 'click', () => this.help());
     this._on($('linkBtn'), 'click', () => (this.onPhoneFile && this.switchToPc && $('linkBtn').textContent.startsWith('🎞')) ? this.switchToPc() : openLinkDialog(this));
     this._on($('sync'), 'click', () => document.getElementById('libSync').click());
@@ -856,6 +859,7 @@ export class Player {
     const was = this.playing;
     if (was) this.pause();
     this.audio.select(v);
+    Store.set('audiosel:' + this.fileKey, v);
     this.audio.warmUp();
     if (was) this.play();
   }
