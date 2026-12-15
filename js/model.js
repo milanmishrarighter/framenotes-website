@@ -1,7 +1,8 @@
 // Notes and projects – the same JSON format as the Android app ("framenotes-project", version 1),
 // plus the shared rules for merging two copies of a project (used by sync on both sides).
 
-export const PALETTE = [0xFFFF5252, 0xFFFFD740, 0xFF69F0AE, 0xFF40C4FF, 0xFFB388FF, 0xFFFF4081, 0xFFFF9100, 0xFFFFFFFF].map(c => c | 0);
+// note colours; keys 1–9 make a note in colour 1–9 (the 9th, lime, is website-only in the picker)
+export const PALETTE = [0xFFFF5252, 0xFFFFD740, 0xFF69F0AE, 0xFF40C4FF, 0xFFB388FF, 0xFFFF4081, 0xFFFF9100, 0xFFFFFFFF, 0xFFC6FF00].map(c => c | 0);
 
 export const css = argb => { const c = argb >>> 0; return `rgba(${(c >> 16) & 255},${(c >> 8) & 255},${c & 255},${((c >>> 24) / 255).toFixed(3)})`; };
 

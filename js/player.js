@@ -24,7 +24,7 @@ export class Player {
     this.wantFrame = -1;     // frame being moved to
     this.inMark = null; this.outMark = null;
     this.selId = null;
-    this.toolColor = PALETTE[0];
+    this.toolColor = Settings.noteColor ?? PALETTE[0];
     this.drawMode = false; this.tool = 'ARROW'; this.drawNoteId = null;
     this.view = { scale: 1, cx: 0.5, cy: 0.5 };
     this.dpr = window.devicePixelRatio || 1;
@@ -450,7 +450,7 @@ export class Player {
   }
   touch(n) { n.updatedAt = Date.now(); this.p.updatedAt = Date.now(); this._save(); this._renderNotes(); this.dirty = true; this._draw(); }
 
-  quickNote() {
+  quickNote(color) {
     if (this.playing) this.pause();
     const a = this.inMark ?? this.cur, b = this.outMark ?? (this.inMark != null ? this.cur : a);
     this.quickRange = [Math.min(a, b), Math.max(a, b)];
@@ -458,7 +458,7 @@ export class Player {
       ? `Range ${FM.timecode(this.quickRange[0], this.fps)} → ${FM.timecode(this.quickRange[1], this.fps)}  (${this.quickRange[1] - this.quickRange[0] + 1} frames)`
       : `Frame ${FM.timecode(this.quickRange[0], this.fps)}  ·  F ${this.quickRange[0]}`;
     $('quickText').value = '';
-    this.quickColor = this.toolColor;
+    this.quickColor = color ?? Settings.noteColor ?? PALETTE[0];
     this._colors($('quickColors'), () => this.quickColor, c => { this.quickColor = c; });
     $('quick').classList.remove('hidden');
     setTimeout(() => $('quickText').focus(), 0);
@@ -467,6 +467,7 @@ export class Player {
     if (!this.quickRange) return;
     const [a, b] = this.quickRange;
     const n = newNote(this.frameUs(a), this.frameUs(b), $('quickText').value.trim(), this.quickColor);
+    Settings.noteColor = this.quickColor; // remembered for the next N / Enter
     if (this.view.scale > 1.05) n.zoom = { ...this.view };
     this.p.notes.push(n); sortNotes(this.p);
     this.inMark = this.outMark = null;
@@ -480,13 +481,14 @@ export class Player {
 
   _colors(el, get, set) {
     el.innerHTML = '';
-    for (const c of PALETTE) {
+    PALETTE.forEach((c, i) => {
       const s = document.createElement('div');
       s.className = 'swatch' + (get() === c ? ' sel' : '');
+      s.title = 'Key ' + (i + 1);
       s.style.background = css(c);
       s.onclick = () => { set(c); this._colors(el, get, set); };
       el.appendChild(s);
-    }
+    });
   }
 
   _renderNotes() {
@@ -530,7 +532,7 @@ export class Player {
     const a = this.noteStart(n), b = this.noteEnd(n);
     $('edTime').textContent = FM.timecode(a, this.fps) + (b > a ? ' → ' + FM.timecode(b, this.fps) + `  (${b - a + 1} frames)` : '');
     if (document.activeElement !== $('edText')) $('edText').value = n.text || '';
-    this._colors($('edColors'), () => n.color, c => { n.color = c; this.touch(n); });
+    this._colors($('edColors'), () => n.color, c => { n.color = c; Settings.noteColor = c; this.touch(n); });
     $('edZoom').textContent = n.zoom ? 'Zoom saved ✓' : 'Save zoom';
   }
 
@@ -829,6 +831,15 @@ export class Player {
         case k === 'i' || k === 'I': this.markIn(); break;
         case k === 'o' || k === 'O': this.markOut(); break;
         case k === 'n' || k === 'N' || k === 'Enter': e.preventDefault(); this.quickNote(); break;
+        case /^[1-9]$/.test(k) && !ctrl && !e.altKey: {
+          // 1–9: a new note in that colour (or recolour the note box if it is already open)
+          e.preventDefault();
+          const c = PALETTE[+k - 1];
+          if (c === undefined) break;
+          if (this.quickRange) { this.quickColor = c; this._colors($('quickColors'), () => this.quickColor, x => { this.quickColor = x; }); $('quickText').focus(); }
+          else this.quickNote(c);
+          break;
+        }
         case k === 'd' || k === 'D': this.setDrawMode(!this.drawMode); break;
         case k === 'z' && ctrl: e.preventDefault(); this.undoShape(); break;
         case k === '0' || k === 'z' || k === 'Z': this.setView({ scale: 1, cx: 0.5, cy: 0.5 }); break;
@@ -923,7 +934,7 @@ export class Player {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
-      ['N / Enter / double-click', 'New note'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>

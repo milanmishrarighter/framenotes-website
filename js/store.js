@@ -58,6 +58,9 @@ export const Settings = {
   /** HDR on an ordinary screen: 'vlc' (VLC 3's curve, close to PotPlayer) or 'mpv' (libplacebo). */
   get hdrLook() { try { return localStorage.getItem('fn_hdr_look') || 'vlc'; } catch (e) { return 'vlc'; } },
   set hdrLook(v) { try { localStorage.setItem('fn_hdr_look', v); } catch (e) {} },
+  /** The colour of the last note made or recoloured: N / Enter makes the next note in it. */
+  get noteColor() { try { const v = localStorage.getItem('fn_note_color'); return v == null ? null : (+v | 0); } catch (e) { return null; } },
+  set noteColor(v) { try { localStorage.setItem('fn_note_color', String(v | 0)); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
 };
