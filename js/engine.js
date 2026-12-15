@@ -276,7 +276,7 @@ export class FrameEngine {
       try {
         this.hdr = new HdrConverter(this.log);
         this.hdr.refWhite = Settings.hdrWhite;
-        this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) converted by the page, white = ${Settings.hdrWhite} nits`);
+        this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) converted by the page (GPU light levels), white = ${Settings.hdrWhite} nits`);
       } catch (e) { this.log('frames: HDR conversion unavailable (' + e.message + ')'); this.hdrFailed = true; return null; }
     }
     return this.hdr;
