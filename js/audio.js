@@ -1,21 +1,44 @@
 // Sound: decodes the chosen audio track in chunks around the playhead and schedules it on the
 // AudioContext clock. While playing, the picture follows this clock.
 
-let ffWorker = null, ffSeq = 0;
+// FFmpeg (WebAssembly) wears out: after ~150 pieces its worker crashes, and the page would then wait
+// for sound forever. So a fresh worker takes over every FF_RECYCLE pieces, and a worker that errors
+// or doesn't answer in time is thrown away (the piece is retried on a new one).
+const FF_RECYCLE = 40, FF_TIMEOUT = 15000;
+let ffWorker = null, ffUses = 0, ffSeq = 0;
 const ffWaiters = new Map();
+function ffKill(why) {
+  if (ffWorker) { try { ffWorker.terminate(); } catch (e) {} ffWorker = null; }
+  for (const w of ffWaiters.values()) { clearTimeout(w.timer); w.reject(new Error(why)); }
+  ffWaiters.clear();
+}
 function ffmpegDecode(format, data) {
+  if (ffWorker && ffUses >= FF_RECYCLE && !ffWaiters.size) ffKill('recycled');
   if (!ffWorker) {
-    ffWorker = new Worker(new URL('./ffworker.js', import.meta.url));
-    ffWorker.onmessage = e => {
-      const w = ffWaiters.get(e.data.id); ffWaiters.delete(e.data.id);
-      if (!w) return;
-      if (e.data.error) w.reject(new Error(e.data.error));
-      else if (!e.data.pcm.byteLength && e.data.log) w.reject(new Error('FFmpeg: ' + e.data.log));
-      else w.resolve(new Float32Array(e.data.pcm));
+    const w = ffWorker = new Worker(new URL('./ffworker.js', import.meta.url));
+    ffUses = 0;
+    w.onmessage = e => {
+      const x = ffWaiters.get(e.data.id); ffWaiters.delete(e.data.id);
+      if (!x) return;
+      clearTimeout(x.timer);
+      if (e.data.error) { if (/abort|memory|unreachable|RuntimeError/i.test(e.data.error) && ffWorker === w) ffKill('FFmpeg crashed'); x.reject(new Error(e.data.error)); }
+      else if (!e.data.pcm.byteLength && e.data.log) x.reject(new Error('FFmpeg: ' + e.data.log));
+      else x.resolve(new Float32Array(e.data.pcm));
     };
+    w.onerror = e => { if (ffWorker === w) ffKill('FFmpeg worker crashed' + (e && e.message ? ': ' + e.message : '')); };
   }
-  const id = ++ffSeq;
-  return new Promise((resolve, reject) => { ffWaiters.set(id, { resolve, reject }); ffWorker.postMessage({ id, format, data }, [data.buffer]); });
+  ffUses++;
+  const id = ++ffSeq, w = ffWorker;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { if (ffWaiters.has(id) && ffWorker === w) ffKill('FFmpeg did not answer'); }, FF_TIMEOUT);
+    ffWaiters.set(id, { resolve, reject, timer });
+    w.postMessage({ id, format, data }, [data.buffer]);
+  });
+}
+
+function timeout(promise, ms, what) {
+  let t;
+  return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' took too long')), ms); })]).finally(() => clearTimeout(t));
 }
 
 function downmix(planes) {
@@ -145,18 +168,60 @@ export class AudioPlayer {
   async play(fromUs, rate = 1, nowUs = null) {
     this.stop();
     if (!this.track) return;
-    if (!this.ctx) { this.ctx = new AudioContext({ latencyHint: 'playback' }); this.gain = this.ctx.createGain(); this.gain.connect(this.ctx.destination); }
+    if (!this.ctx) {
+      this.ctx = new AudioContext({ latencyHint: 'playback' }); this.gain = this.ctx.createGain(); this.gain.connect(this.ctx.destination);
+      this.ctx.onstatechange = () => { if (this.playingWanted && this.ctx.state !== 'running' && this.ctx.state !== 'closed') { this.log('sound: output ' + this.ctx.state + ', resuming'); this.ctx.resume().catch(() => {}); } };
+    }
     this.gain.gain.value = this.volume;
+    this.playingWanted = true;
     await this.ctx.resume();
     const gen = ++this.gen;
     this.rate = rate;
     this.started = false;
     this.mediaStartUs = fromUs;
     this.needReset = true;
-    // formats decoded by FFmpeg in pieces (TrueHD, DTS…) need a little of the previous piece to find
-    // their sync point again; that overlap is decoded and then trimmed off
     await this._webcodecsOk();
     if (gen !== this.gen) return;
+    this.playAt = performance.now();
+    this.lastFed = performance.now();
+    this.scheduledUntil = fromUs;
+    this.nowUs = nowUs;
+    clearInterval(this.dog);
+    this.dog = setInterval(() => this._watch(), 1000);
+    this._feed(gen, fromUs, nowUs);
+  }
+
+  /**
+   * Watchdog: whatever goes wrong underneath (a decoder that hangs or crashes, a file read that stalls),
+   * if the sound has run dry while the film is playing, the feeding starts again where the film is.
+   */
+  _watch() {
+    if (!this.playingWanted || !this.ctx) return;
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') this.ctx.resume().catch(() => {});
+    const quietMs = performance.now() - this.lastFed;
+    let atUs;
+    if (this.started) {
+      atUs = this.clock();
+      if (atUs >= this.m.durationUs - 500000) return;
+      if (!(atUs > this.scheduledUntil + 250000 && quietMs > 2000)) return;
+    } else {
+      if (performance.now() - this.playAt < 4000 || quietMs < 4000) return;
+      atUs = this.nowUs ? this.nowUs() : this.mediaStartUs;
+    }
+    this.restarts = (this.restarts || 0) + 1;
+    this.log('sound: ran dry at ' + (atUs / 1e6).toFixed(1) + ' s, restarting it (' + this.restarts + ')');
+    if (!this.wc) ffKill('restart');
+    this.needReset = true;
+    const gen = ++this.gen;
+    this.lastFed = performance.now();
+    this.scheduledUntil = atUs;
+    this._feed(gen, atUs, this.nowUs);
+  }
+
+  async _feed(gen, fromUs, nowUs) {
+    // formats decoded by FFmpeg in pieces (TrueHD, DTS…) need a little of the previous piece to find
+    // their sync point again; that overlap is decoded and then trimmed off
+    const rate = this.rate;
     const overlapUs = this.wc ? 0 : 400000;
     let nextUs = fromUs, lastPts = -Infinity, scheduledUntil = fromUs, tail = [], failures = 0;
     while (gen === this.gen) {
@@ -164,8 +229,8 @@ export class AudioPlayer {
       if (this.started && scheduledUntil - now > 3e6) { await new Promise(r => setTimeout(r, 150)); continue; }
       const chunkMs = this.started ? 2500 : 700; // a short first piece: sound starts sooner
       let fresh;
-      try { fresh = (await this.m.audioPackets(this.track.id, nextUs, nextUs + chunkMs * 1000)).filter(p => p.ptsUs > lastPts); }
-      catch (e) { this.log('sound: read failed ' + e.message); await new Promise(r => setTimeout(r, 300)); continue; }
+      try { fresh = (await timeout(this.m.audioPackets(this.track.id, nextUs, nextUs + chunkMs * 1000), 10000, 'reading sound')).filter(p => p.ptsUs > lastPts); }
+      catch (e) { if (gen !== this.gen) return; this.log('sound: read failed ' + e.message); await new Promise(r => setTimeout(r, 300)); continue; }
       if (gen !== this.gen) return;
       if (!fresh.length) { if (nextUs >= this.m.durationUs) return; nextUs += chunkMs * 1000; continue; }
       const firstNew = fresh[0].ptsUs;
@@ -174,11 +239,14 @@ export class AudioPlayer {
       tail = overlapUs ? packets.filter(p => p.ptsUs >= lastPts - overlapUs) : [];
       nextUs = lastPts + 1;
       let pcm;
-      try { pcm = await this._decode(packets); failures = 0; }
+      try { pcm = await timeout(this._decode(packets), 12000, 'decoding sound'); failures = 0; }
       catch (e) {
-        // one bad piece must not silence the rest of the film: skip it and carry on
+        if (gen !== this.gen) return;
+        // one bad piece must not silence the rest of the film: skip it and carry on (on a fresh decoder)
         this.log('sound: a piece could not be decoded (' + e.message + ')');
-        if (++failures >= 8) { this.log('sound: giving up on this track'); return; }
+        this.needReset = true;
+        if (!this.wc) ffKill('after a failed piece');
+        if (++failures >= 8) { this.log('sound: giving up on this track'); this.playingWanted = false; return; }
         continue;
       }
       if (gen !== this.gen) return;
@@ -208,6 +276,8 @@ export class AudioPlayer {
         src.onended = () => { const i = this.sources.indexOf(src); if (i >= 0) this.sources.splice(i, 1); };
       }
       scheduledUntil = Math.max(scheduledUntil, chunkEndUs);
+      this.scheduledUntil = scheduledUntil;
+      this.lastFed = performance.now();
     }
   }
 
@@ -221,6 +291,8 @@ export class AudioPlayer {
 
   stop() {
     this.gen++;
+    this.playingWanted = false;
+    clearInterval(this.dog);
     this.started = false;
     for (const s of this.sources) { try { s.stop(); } catch (e) {} }
     this.sources = [];
