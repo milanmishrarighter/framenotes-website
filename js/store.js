@@ -55,6 +55,9 @@ export const Settings = {
   /** 'auto': HDR films in real HDR when the screen is HDR; 'off': always tone-mapped to ordinary range. */
   get hdrOutput() { try { return localStorage.getItem('fn_hdr_out') || 'auto'; } catch (e) { return 'auto'; } },
   set hdrOutput(v) { try { localStorage.setItem('fn_hdr_out', v); } catch (e) {} },
+  /** HDR on an ordinary screen: 'vlc' (VLC 3's curve, close to PotPlayer) or 'mpv' (libplacebo). */
+  get hdrLook() { try { return localStorage.getItem('fn_hdr_look') || 'vlc'; } catch (e) { return 'vlc'; } },
+  set hdrLook(v) { try { localStorage.setItem('fn_hdr_look', v); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
 };

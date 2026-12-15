@@ -359,9 +359,10 @@ export class FrameEngine {
   }
 
   _hdrConverter(frame) {
-    if (this.hdrFailed || !HdrConverter.wants(frame)) return null;
+    if (this.hdrFailed || !(HdrConverter.wants(frame) || this.m.hdr)) return null;
     if (!this.hdr && this.hdrOut && !this.hdrOut.failed) {
       this.hdr = this.hdrOut;
+      this.hdr.mediaHdr = this.m.hdr;
       this.hdr.peak = this.m.hdrPeak || 1000; // for ordinary previews
       if (this.onHdr) setTimeout(() => this.onHdr(), 0);
       this.log(`frames: HDR (${frame.colorSpace.transfer}, ${frame.format}) shown as HDR on this HDR screen`);
@@ -369,6 +370,8 @@ export class FrameEngine {
     if (!this.hdr) {
       try {
         this.hdr = new HdrConverter(this.log);
+        this.hdr.mediaHdr = this.m.hdr;
+        this.hdr.look = Settings.hdrLook;
         this.hdr.peak = this.m.hdrPeak || 1000;
         this.hdr.exposure = this.exposure || 1;
         if (this.onHdr) setTimeout(() => this.onHdr(), 0);

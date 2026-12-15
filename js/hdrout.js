@@ -229,7 +229,8 @@ export class HdrScreen {
     const v = frame.visibleRect || { x: 0, y: 0, width: frame.displayWidth, height: frame.displayHeight };
     const ab = new ArrayBuffer(48), f = new Float32Array(ab), u = new Uint32Array(ab);
     f.set([v.x, v.y, v.width, v.height, W, H, plan ? plan.max : 1, 0]);
-    u.set([src.mode, frame.colorSpace.fullRange ? 1 : 0, frame.colorSpace.transfer === 'hlg' ? 2 : 1, 0], 8);
+    const tf = HdrConverter.wants(frame) ? frame.colorSpace.transfer : (this.mediaHdr || 'pq');
+    u.set([src.mode, frame.colorSpace.fullRange ? 1 : 0, tf === 'hlg' ? 2 : 1, 0], 8);
     d.queue.writeBuffer(this.cu, 0, ab);
     const out = d.createTexture({ size: [W, H], format: 'rgb10a2unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | (usage || 0) });
     const bg = d.createBindGroup({ layout: this.conv.getBindGroupLayout(0), entries: [
@@ -265,7 +266,7 @@ export class HdrScreen {
 
   /** WebGL reads the frame (Chrome's float upload, known to keep HDR light levels) and hands it over. */
   async _bridge(frame, W, H) {
-    if (!this.bridge) { this.bridge = new HdrConverter(this.log, { pq: true }); this.bridge.useRaw = false; this.bridge.exposure = 1; }
+    if (!this.bridge) { this.bridge = new HdrConverter(this.log, { pq: true }); this.bridge.useRaw = false; this.bridge.exposure = 1; this.bridge.mediaHdr = this.mediaHdr; }
     const bmp = await this.bridge.convert(frame, W, H);
     const tex = this.device.createTexture({ size: [W, H], format: 'rgb10a2unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
     try { this.device.queue.copyExternalImageToTexture({ source: bmp }, { texture: tex, colorSpace: 'srgb' }, [W, H]); }
@@ -291,6 +292,11 @@ export class HdrScreen {
       try { const t = await this._make(route, frame, plan, 192, 108); const v = await this._readback10(t); t.destroy(); return v; }
       catch (e) { this.badRoutes.add(route); this.log(`frames: HDR route "${route}" unavailable (${e.message})`); return null; }
     };
+    if (!HdrConverter.wants(frame)) {
+      // frames not labelled HDR by the decoder: the WebGPU copy would read them as ordinary video
+      this.badRoutes.add('direct');
+      this.log(`frames: the decoder didn't label the frames HDR – treating them as ${(this.mediaHdr || 'pq').toUpperCase()} from the file`);
+    }
     const diff = (A, B) => { let s = 0; for (let i = 0; i < A.length; i++) s += Math.abs(A[i] - B[i]); return s / A.length * 1023; };
     const direct = await small('direct');
     const ref = plan ? await small('raw') : null;

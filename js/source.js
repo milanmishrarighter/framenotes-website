@@ -1,4 +1,5 @@
 // One interface over MKV and MP4: video decoder setup, frame rate, packets from a keyframe, audio packets.
+import { hvcCColour } from './vui.js';
 import { MkvFile, readBytes, vint, ID } from './mkv.js';
 import { Mp4File } from './mp4.js';
 
@@ -101,13 +102,27 @@ export class Media {
     m.width = vt.width; m.height = vt.height;
     m.displayWidth = vt.displayWidth || (vt.parH ? Math.round(vt.width * vt.parH / vt.parV) : vt.width);
     m.displayHeight = vt.displayHeight || vt.height;
+    // HDR? The MKV/MP4 header often doesn't say: then the colour description inside the HEVC stream
+    m.colourFrom = vt.transfer ? 'file header' : '';
+    if (!vt.transfer && /^(V_MPEGH\/ISO\/HEVC|hvc1|hev1)/.test(vt.codec || vt.codec4 || '')) {
+      const c = hvcCColour(vt.priv);
+      if (c && c.transfer) { vt.transfer = c.transfer; vt.primaries = vt.primaries || c.primaries; vt.matrix = c.matrix; m.colourFrom = 'HEVC stream'; }
+      if (c) vt.fullRange = c.fullRange;
+    }
     m.hdr = vt.transfer === 16 ? 'pq' : vt.transfer === 18 ? 'hlg' : '';
     // the film's peak brightness for tone mapping: MaxCLL, else the mastering display's maximum
     m.hdrPeak = (vt.maxCLL > 100 && vt.maxCLL <= 10000) ? vt.maxCLL : (vt.masteringMax > 100 && vt.masteringMax <= 10000) ? Math.round(vt.masteringMax) : 1000;
     m.decoderConfig = { codec: cfg.codec, codedWidth: vt.width, codedHeight: vt.height, optimizeForLatency: true };
     if (cfg.description) m.decoderConfig.description = cfg.description;
+    // tell the decoder the colours too: some graphics-card decoders drop them from the frames
+    if (m.hdr) m.decoderConfig.colorSpace = { primaries: 'bt2020', transfer: m.hdr, matrix: 'bt2020-ncl', fullRange: !!vt.fullRange };
     let ok = false;
     try { ok = (await VideoDecoder.isConfigSupported(m.decoderConfig)).supported; } catch (e) { ok = false; }
+    if (!ok && m.decoderConfig.colorSpace) {
+      // a browser that won't take the colour hint: decode without it (the page still treats the film as HDR)
+      delete m.decoderConfig.colorSpace;
+      try { ok = (await VideoDecoder.isConfigSupported(m.decoderConfig)).supported; } catch (e) { ok = false; }
+    }
     if (!ok) {
       const name = cfg.codec.startsWith('hvc1') ? 'HEVC (H.265)' : cfg.codec.startsWith('av01') ? 'AV1' : cfg.codec.startsWith('avc1') ? 'H.264' : cfg.codec;
       throw new Error(`This browser can't decode ${name} video${cfg.codec.startsWith('hvc1') ? ' – HEVC needs Chrome or Edge on a PC whose graphics card decodes HEVC (most from 2016 on), with hardware acceleration turned on' : ''}.`);

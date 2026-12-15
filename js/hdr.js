@@ -31,6 +31,8 @@ uniform bool fullRange;
 uniform int transfer;      // 1 = PQ, 2 = HLG
 uniform vec4 vis;
 uniform float exposure;
+uniform int look;          // 0 = libplacebo table (mpv), 1 = VLC 3 for Windows (also close to PotPlayer)
+uniform bool untagged;     // float route, but the decoder didn't label the frame HDR: undo the browser's ordinary-video reading
 uniform bool outPQ;        // for the HDR screen (hdrout.js): PQ BT.2020 out instead of the SDR look
 uniform float ditherAmp;   // PQ out into 8 bits: dithered
 
@@ -47,6 +49,12 @@ vec3 hlgToNits(vec3 e) {
   return 1000.0 * s * pow(max(y, 1e-6), 0.2);
 }
 const mat3 BT709_TO_2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
+const mat3 BT2020_TO_709 = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187);
+// VLC (modules/video_output/win32/d3d11_shaders.c): Hable's filmic curve, 1.0 = 100 nits, white at 11.2
+vec3 hable(vec3 x) {
+  const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;
+  return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+}
 
 void main() {
   vec3 nits; // BT.2020 light
@@ -61,11 +69,24 @@ void main() {
     else { cb -= 0.5; cr -= 0.5; }
     vec3 e = clamp(vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb), 0.0, 1.0);
     nits = transfer == 2 ? hlgToNits(e) : pqDecode(e);
+  } else if (untagged) {
+    // the browser read the HDR signal as ordinary video (Chrome: BT.601 colours, measured): back to
+    // Y'CbCr, then BT.2020 + PQ/HLG. Very saturated colours were clipped by the browser and stay so.
+    vec3 v = texture(F, uv).rgb;
+    float y = dot(v, vec3(0.299, 0.587, 0.114));
+    float cb = (v.b - y) / 1.772, cr = (v.r - y) / 1.402;
+    vec3 e = clamp(vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb), 0.0, 1.0);
+    nits = transfer == 2 ? hlgToNits(e) : pqDecode(e);
   } else {
     vec3 v = texture(F, uv).rgb;
     vec3 a = abs(v);
     vec3 lin = sign(v) * mix(a / 12.92, pow((a + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), a));
     nits = max(BT709_TO_2020 * lin, 0.0) * 203.0;
+  }
+  if (look == 1 && !outPQ) {
+    vec3 l = max(BT2020_TO_709 * (nits * exposure), 0.0) / 100.0;
+    o = vec4(pow(clamp(hable(l) / hable(vec3(11.2)), 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+    return;
   }
   vec3 e = pqEncode(nits * exposure);
   if (outPQ) {
@@ -86,6 +107,8 @@ export class HdrConverter {
   constructor(log, opts) {
     this.log = log || (() => {});
     this.outPQ = !!(opts && opts.pq);
+    this.look = 'vlc';      // 'vlc' or 'mpv'
+    this.mediaHdr = '';     // 'pq'/'hlg' from the file, for frames the decoder didn't label
     this.canvas = new OffscreenCanvas(16, 16);
     const gl = this.canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false });
     if (!gl) throw new Error('WebGL2 not available');
@@ -124,6 +147,12 @@ export class HdrConverter {
     this.rawFailed = false;
     this.buffer = null;
     this.path = '';
+  }
+
+  /** PQ or HLG: from the frame's label, else from the file. */
+  tf(frame) {
+    const t = frame.colorSpace && frame.colorSpace.transfer;
+    return t === 'pq' || t === 'hlg' ? t : (this.mediaHdr || 'pq');
   }
 
   static wants(frame) {
@@ -165,6 +194,7 @@ export class HdrConverter {
 
   _float(frame) {
     const gl = this.gl;
+    gl.uniform1i(this.u('untagged'), HdrConverter.wants(frame) ? 0 : 1);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.tex[3]);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, frame.displayWidth, frame.displayHeight, 0, gl.RGBA, gl.HALF_FLOAT, frame);
@@ -176,6 +206,10 @@ export class HdrConverter {
   /** Loads the libplacebo table for the film's peak (the nearest of 1000/2000/4000/10000 nits). */
   async _loadLut() {
     if (this.outPQ) return;
+    if (this.look === 'vlc') {
+      if (!this._lookLogged) { this._lookLogged = true; this.log('frames: HDR look of VLC (Hable curve, 100-nit white, as VLC 3 on Windows) – Settings can switch to mpv'); }
+      return;
+    }
     const peaks = [1000, 2000, 4000, 10000];
     const want = peaks.reduce((a, b) => Math.abs(Math.log(b / this.peak)) < Math.abs(Math.log(a / this.peak)) ? b : a);
     if (this.lutPeak === want) return;
@@ -201,20 +235,29 @@ export class HdrConverter {
    */
   async _choosePath(frame, plan) {
     this.useRaw = false;
+    if (!HdrConverter.wants(frame)) {
+      this.log(`frames: the decoder didn't label the frames HDR (colour ${JSON.stringify(frame.colorSpace && frame.colorSpace.toJSON ? frame.colorSpace.toJSON() : frame.colorSpace)}) – treating them as ${this.tf(frame).toUpperCase()} from the file`);
+      if (plan) { this.useRaw = true; this.log('frames: using the raw pixels (' + frame.format + ')'); return; }
+    }
     if (!plan) { this.log('frames: raw HDR pixels not offered by the browser – using GPU light levels'); return; }
     try {
       const gl = this.gl, w = 192, h = 108;
       if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
       gl.viewport(0, 0, w, h);
-      gl.uniform1i(this.u('transfer'), frame.colorSpace.transfer === 'hlg' ? 2 : 1);
+      gl.uniform1i(this.u('transfer'), this.tf(frame) === 'hlg' ? 2 : 1);
       gl.uniform1f(this.u('exposure'), 1);
+      gl.uniform1i(this.u('look'), this.look === 'vlc' ? 1 : 0);
+      if (this.look !== 'vlc') await this._loadLut();
       const read = () => { const px = new Uint8Array(w * h * 4); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px); return px; };
       await this._raw(frame, plan); const a = read();
       this._float(frame); const b = read();
-      let d = 0; for (let i = 0; i < a.length; i += 4) d += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
-      d /= (a.length / 4) * 3;
-      this.useRaw = d > 4;
-      this.log(`frames: raw and GPU HDR light levels differ by ${d.toFixed(1)}/255 – using ${this.useRaw ? 'the raw pixels' : 'the GPU route'}`);
+      let d = 0; const per = [];
+      for (let i = 0; i < a.length; i += 4) { const x = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])); per.push(x); d += x; }
+      d /= per.length; per.sort((x, y) => x - y);
+      const p99 = per[Math.floor(per.length * 0.99)];
+      // the GPU route only if it gives the same picture everywhere (it can be off on very saturated colours)
+      this.useRaw = d > 3 || p99 > 16;
+      this.log(`frames: raw and GPU HDR pictures differ by ${d.toFixed(1)}/255 on average, ${p99}/255 at the most different 1% – using ${this.useRaw ? 'the raw pixels' : 'the GPU route'}`);
     } catch (e) { this.useRaw = false; this.log('frames: HDR route check failed (' + e.message + ')'); }
   }
 
@@ -242,8 +285,9 @@ export class HdrConverter {
       catch (e) { this.rawFailed = true; this.log('frames: raw HDR pixels unavailable (' + e.message + ')'); this._float(frame); }
     } else this._float(frame);
     if (path !== this.path) { this.path = path; this.log(`frames: HDR light read from ${path} (frame format ${frame.format})`); }
-    gl.uniform1i(this.u('transfer'), frame.colorSpace.transfer === 'hlg' ? 2 : 1);
+    gl.uniform1i(this.u('transfer'), this.tf(frame) === 'hlg' ? 2 : 1);
     gl.uniform1f(this.u('exposure'), this.exposure);
+    gl.uniform1i(this.u('look'), this.look === 'vlc' ? 1 : 0);
     gl.viewport(0, 0, W, H);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return this.canvas.transferToImageBitmap();

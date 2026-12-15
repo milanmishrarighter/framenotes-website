@@ -79,7 +79,7 @@ export class Player {
     this.p.videoWidth = this.p.videoWidth || m.displayWidth;
     this.p.videoHeight = this.p.videoHeight || m.displayHeight;
     if (!this.p.durationMs) this.p.durationMs = Math.round(m.durationUs / 1000);
-    this.log(`open ${this.file.name}: ${m.kind} ${m.decoderConfig.codec} ${m.width}x${m.height} ${FM.fpsLabel(m.fps)} fps, audio: ${m.audioTracks.map(a => a.label).join(', ') || 'none'}, subtitles: ${m.subtitleTracks.length}`);
+    this.log(`open ${this.file.name}: ${m.kind} ${m.decoderConfig.codec} ${m.width}x${m.height} ${FM.fpsLabel(m.fps)} fps${m.hdr ? `, HDR ${m.hdr.toUpperCase()} (says the ${m.colourFrom})` : ', not marked HDR'}, audio: ${m.audioTracks.map(a => a.label).join(', ') || 'none'}, subtitles: ${m.subtitleTracks.length}`);
     const saved = await Store.get('pos:' + this.fileKey);
     const start = Math.min(saved || 0, this.engine.totalFrames - 1);
     this.p.lastOpenedAt = Date.now();
