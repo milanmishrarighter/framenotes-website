@@ -6,7 +6,7 @@ import { AudioPlayer } from './audio.js';
 import { Subtitles, drawSubtitles, subLabel, subKind } from './subs.js';
 import { Store, Settings } from './store.js';
 import { sync, putRepoFile } from './sync.js';
-import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge } from './model.js';
+import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge, MARKER_TAG, MARKER_COLOR, isMarker } from './model.js';
 import { dialog, choose, prompt, flash, esc } from './ui.js';
 import { openLinkDialog } from './link.js';
 import { HdrScreen, drawable } from './hdrout.js';
@@ -391,11 +391,23 @@ export class Player {
     }
     // notes
     for (const n of this.p.notes) {
+      if (isMarker(n)) continue;
       const a = this.noteStart(n), b = this.noteEnd(n);
       if (b < start - 1 || a > start + span + 1) continue;
       ctx.fillStyle = css(n.color);
       if (b > a || ppf >= 6) ctx.fillRect(X(a), H * 0.12, Math.max(2 * d, X(b + (ppf >= 6 ? 1 : 0)) - X(a)), 7 * d);
       else { ctx.beginPath(); ctx.arc(X(a), H * 0.2, (n.id === this.selId ? 5 : 3.5) * d, 0, Math.PI * 2); ctx.fill(); }
+    }
+    // quick markers (Tab): a thin line through the track with a diamond on top
+    for (const n of this.p.notes) {
+      if (!isMarker(n)) continue;
+      const a = this.noteStart(n);
+      if (a < start - 1 || a > start + span + 1) continue;
+      const mx = X(a) + (ppf >= 6 ? ppf / 2 : 0), r = (n.id === this.selId ? 6 : 4.5) * d, my = H * 0.2;
+      ctx.fillStyle = css(n.color);
+      ctx.globalAlpha = 0.75; ctx.fillRect(mx - 0.5 * d, my, 1 * d, H * 0.45); ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.moveTo(mx, my - r); ctx.lineTo(mx + r, my); ctx.lineTo(mx, my + r); ctx.lineTo(mx - r, my); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 1 * d; ctx.stroke();
     }
     // playhead: when close in it covers the whole frame cell
     const x = X(this.cur);
@@ -477,6 +489,20 @@ export class Player {
     flash('Note saved');
     return n;
   }
+  /** Tab: a marker at the frame on screen – no text, playing carries on. */
+  quickMark() {
+    if (!this.engine) return;
+    const f = this.cur, us = this.frameUs(f);
+    if (this.p.notes.some(n => isMarker(n) && this.noteStart(n) === f)) { flash('Marker already here'); return; }
+    const n = newNote(us, us, '', MARKER_COLOR);
+    n.tags = [MARKER_TAG];
+    this.p.notes.push(n); sortNotes(this.p);
+    n.updatedAt = Date.now(); this.p.updatedAt = Date.now(); this._save();
+    this._renderNotes(); this._drawTimeline();
+    const count = this.p.notes.filter(isMarker).length;
+    flash(`◆ Marker ${count} · ${FM.timecode(f, this.fps)}`);
+    return n;
+  }
   closeQuick() { $('quick').classList.add('hidden'); this.quickRange = null; $('overlay').focus(); }
 
   _colors(el, get, set) {
@@ -494,20 +520,22 @@ export class Player {
   _renderNotes() {
     const list = $('notes');
     const q = $('search').value.trim().toLowerCase();
-    const here = $('hereOnly').checked;
-    const notes = this.p.notes.filter(n => (!q || (n.text || '').toLowerCase().includes(q)) && (!here || (this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n))));
+    const here = $('hereOnly').checked, marks = $('markersOnly').checked;
+    const notes = this.p.notes.filter(n => (!marks || isMarker(n)) && (!q || (q === 'marker' && isMarker(n)) || (n.text || '').toLowerCase().includes(q)) && (!here || (this.cur >= this.noteStart(n) && this.cur <= this.noteEnd(n))));
     list.innerHTML = '';
+    const markNo = new Map(); this.p.notes.filter(isMarker).forEach((n, i) => markNo.set(n.id, i + 1));
     for (const n of notes) {
       const row = document.createElement('div');
-      row.className = 'note' + (n.id === this.selId ? ' sel' : '');
+      const mk = isMarker(n);
+      row.className = 'note' + (mk ? ' marker' : '') + (n.id === this.selId ? ' sel' : '');
       row.dataset.id = n.id;
       const a = this.noteStart(n), b = this.noteEnd(n);
       const title = (n.text || '').trim();
-      row.innerHTML = `<div class="dot" style="background:${css(n.color)}"></div><div><div class="nt">${FM.timecode(a, this.fps)}${b > a ? ' → ' + FM.timecode(b, this.fps) : ''}${n.shapes.length ? ' · ✏' + n.shapes.length : ''}</div><div class="nx${title ? '' : ' empty'}">${title ? esc(title.length > 300 ? title.slice(0, 300) + '…' : title) : 'no text'}</div></div>`;
+      row.innerHTML = `<div class="dot" style="background:${css(n.color)}"></div><div><div class="nt">${FM.timecode(a, this.fps)}${b > a ? ' → ' + FM.timecode(b, this.fps) : ''}${n.shapes.length ? ' · ✏' + n.shapes.length : ''}</div><div class="nx${title ? '' : ' empty'}">${title ? esc(title.length > 300 ? title.slice(0, 300) + '…' : title) : (mk ? 'Marker ' + markNo.get(n.id) : 'no text')}</div></div>`;
       row.onclick = () => this.openNote(n);
       list.appendChild(row);
     }
-    if (!notes.length) list.innerHTML = `<div class="muted" style="padding:14px">${this.p.notes.length ? 'No matching notes' : 'No notes yet. Press N or double-click the picture to add one.'}</div>`;
+    if (!notes.length) list.innerHTML = `<div class="muted" style="padding:14px">${marks ? 'No markers yet. Press Tab while watching to drop one.' : this.p.notes.length ? 'No matching notes' : 'No notes yet. Press N or double-click the picture to add one.'}</div>`;
     this._markActive();
     this._renderEditor();
   }
@@ -608,6 +636,7 @@ export class Player {
     this._on($('panelBtn'), 'click', () => { $('panel').classList.toggle('hidden'); setTimeout(() => this._resize(), 0); });
     this._on($('search'), 'input', () => this._renderNotes());
     this._on($('hereOnly'), 'change', () => this._renderNotes());
+    this._on($('markersOnly'), 'change', () => this._renderNotes());
     this._on($('edText'), 'input', () => { const n = this.p.notes.find(x => x.id === this.selId); if (n) { n.text = $('edText').value; n.updatedAt = Date.now(); this.p.updatedAt = Date.now(); this._save(); clearTimeout(this._listT); this._listT = setTimeout(() => this._renderNotes(), 400); this.dirty = true; this._draw(); } });
     this._on($('edText'), 'keydown', e => e.stopPropagation());
     this._on($('search'), 'keydown', e => e.stopPropagation());
@@ -878,6 +907,7 @@ export class Player {
           else if (this.view.scale > 1) this.setView({ scale: 1, cx: 0.5, cy: 0.5 });
           break;
         case k === '?': this.help(); break;
+        case k === 'Tab' && !e.shiftKey && !ctrl && !e.altKey: e.preventDefault(); this.quickMark(); break;
         case k === 's' || k === 'S': this.toggleMeter(); break;
       }
     });
@@ -955,7 +985,7 @@ export class Player {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
-      ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['Tab', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>

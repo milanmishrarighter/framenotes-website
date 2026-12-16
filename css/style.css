@@ -116,3 +116,7 @@ dialog .kbd td:first-child { font-family: ui-monospace, Menlo, Consolas, monospa
 .meter { position: absolute; left: 10px; top: 10px; z-index: 6; pointer-events: none; white-space: pre-wrap; font: 12px/1.45 ui-monospace, monospace;
   background: rgba(0,0,0,.72); color: #cfe9d6; padding: 6px 9px; border-radius: 6px; max-width: calc(100% - 20px); overflow: hidden; }
 .meter.bad { color: #ffb4a8; }
+
+.note.marker .dot { border-radius: 2px; transform: rotate(45deg) scale(.85); }
+.note.marker .nx.empty { color: #7fefff; font-style: normal; }
+.markfilter { color: #7fefff; }

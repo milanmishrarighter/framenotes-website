@@ -77,6 +77,10 @@ export function newNote(startUs, endUs, text, color) {
   return { id: newId(), startUs, endUs: Math.max(startUs, endUs), text: text || '', color: color ?? PALETTE[0], tags: [], shapes: [], createdAt: now, updatedAt: now };
 }
 
+// quick markers (Tab): notes with no text, tagged "marker" (the Android app keeps tags), in their own colour
+export const MARKER_TAG = 'marker', MARKER_COLOR = 0xFF00E5FF | 0;
+export const isMarker = n => (n.tags || []).includes(MARKER_TAG);
+
 export const noteTitle = n => (n.text || '').split('\n').find(l => l.trim())?.trim() || '';
 
 /** All keys a project answers to: its own, aliases, and linked files. */
