@@ -11,6 +11,7 @@ import { dialog, choose, prompt, flash, esc, keyForControl } from './ui.js';
 import { openLinkDialog } from './link.js';
 import { HdrScreen, drawable } from './hdrout.js';
 import { recordTitle, Titles } from './titles.js';
+import { HoverFrames } from './hoverframes.js';
 
 const $ = id => document.getElementById(id);
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4];
@@ -444,6 +445,26 @@ export class Player {
       ctx.fillStyle = 'rgba(0,0,0,.85)'; ctx.fillRect(hx - 3 * d, 3 * d, tw + 6 * d, 14 * d);
       ctx.fillStyle = '#ddd'; ctx.fillText(t, hx, 14 * d);
     }
+  }
+
+  /** The picture above the timeline: the frame under the mouse (keyframe first, exact frame a moment later). */
+  _hoverPreview() {
+    const box = $('hoverPrev');
+    if (this.hoverX == null || !this.engine || this.closed) { box.classList.add('hidden'); if (this.hover) this.hover.idle(); return; }
+    if (!this.hover || this.hover.engine !== this.engine) {
+      if (this.hover) this.hover.close();
+      this.hover = new HoverFrames(this.media, this.engine, { width: 192, log: s => this.log(s), onReady: () => this._hoverPreview() });
+    }
+    const f = this._timelineFrame(this.hoverX), hv = this.hover, r = hv.get(f);
+    const c = $('hoverCanvas');
+    if (c.width !== hv.w || c.height !== hv.h) { c.width = hv.w; c.height = hv.h; c.style.width = hv.w + 'px'; c.style.height = hv.h + 'px'; }
+    const ctx = c.getContext('2d');
+    if (r) ctx.drawImage(r.bmp, 0, 0, hv.w, hv.h); else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, hv.w, hv.h); }
+    $('hoverTime').textContent = FM.timecode(f, this.fps) + (r && r.exact ? '' : '  …');
+    box.classList.toggle('loading', !(r && r.exact));
+    const wrapW = $('timeline').clientWidth;
+    box.style.left = Math.max(4, Math.min(wrapW - hv.w - 6, this.hoverX - hv.w / 2)) + 'px';
+    box.classList.remove('hidden');
   }
 
   _timelineFrame(cssX) {
@@ -890,9 +911,10 @@ export class Player {
       this.hoverX = e.offsetX;
       if (panning) { this.tl.start = panning.start - (e.offsetX - panning.x) / t.clientWidth * this.tl.span; this._tlFix(); }
       this._drawTimeline();
+      this._hoverPreview();
       if (scrubbing) seek(this._timelineFrame(e.offsetX));
     });
-    this._on(t, 'pointerleave', () => { this.hoverX = null; this._drawTimeline(); });
+    this._on(t, 'pointerleave', () => { this.hoverX = null; this._drawTimeline(); this._hoverPreview(); });
     this._on(t, 'pointerup', async e => {
       if (panning) { panning = null; return; }
       if (!scrubbing) return;
@@ -1181,6 +1203,8 @@ export class Player {
     if (this.engine) { Store.set('pos:' + this.fileKey, this.cur); await this.flush(); }
     for (const [el, ev, fn, opt] of this.handlers) el.removeEventListener(ev, fn, opt);
     if (this.audio) this.audio.close();
+    if (this.hover) { this.hover.close(); this.hover = null; }
+    $('hoverPrev').classList.add('hidden');
     if (this.engine) this.engine.close();
     if (this.hdrScreen) { this.hdrScreen.destroy(); this.hdrScreen = null; }
     $('hdrvideo').classList.add('hidden');
