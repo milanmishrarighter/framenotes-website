@@ -1,6 +1,16 @@
 // Small UI helpers: dialogs, choices, prompts, flash messages.
 const $ = id => document.getElementById(id);
 
+/** True when a key belongs to the focused control rather than to the shortcuts: typing in a text box,
+ * arrows / Home / End on a slider, Space on a checkbox. Any other key (\\, T, Space…) on a slider is a shortcut. */
+export function keyForControl(e) {
+  const t = e.target, tag = t && t.tagName;
+  if (tag === 'TEXTAREA' || (t && t.isContentEditable) || tag === 'SELECT') return true;
+  if (tag !== 'INPUT') return false;
+  if (!['range', 'checkbox', 'radio', 'button', 'color'].includes(t.type)) return true;
+  return /^(Arrow|Home$|End$|Page)/.test(e.key) || (e.key === ' ' && t.type !== 'range');
+}
+
 export const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 /** Shows a dialog; resolves with the clicked button's value (or null when dismissed). */

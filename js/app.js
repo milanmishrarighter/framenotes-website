@@ -4,7 +4,7 @@ import { sync } from './sync.js';
 import { keyFor, idForKey, newProject, projectKeys, FM } from './model.js';
 import { Player } from './player.js';
 import { linkProjects, openLinkDialog } from './link.js';
-import { dialog, choose, esc } from './ui.js';
+import { dialog, choose, esc, keyForControl } from './ui.js';
 import { Titles, recordTitle, showTitles, onTitlesChanged } from './titles.js';
 
 const $ = id => document.getElementById(id);
@@ -224,7 +224,7 @@ function init() {
   $('libTitles').onclick = () => showTitles();
   document.addEventListener('keydown', e => {
     if (player || $('dlg').open || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (keyForControl(e)) return;
     if (e.key === 't' || e.key === 'T') { e.preventDefault(); recordTitle(); }
   });
   $('libSync').onclick = syncClicked;

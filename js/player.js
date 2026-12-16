@@ -7,7 +7,7 @@ import { Subtitles, drawSubtitles, subLabel, subKind } from './subs.js';
 import { Store, Settings } from './store.js';
 import { sync, putRepoFile } from './sync.js';
 import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge, MARKER_TAG, MARKER_COLOR, isMarker } from './model.js';
-import { dialog, choose, prompt, flash, esc } from './ui.js';
+import { dialog, choose, prompt, flash, esc, keyForControl } from './ui.js';
 import { openLinkDialog } from './link.js';
 import { HdrScreen, drawable } from './hdrout.js';
 import { recordTitle } from './titles.js';
@@ -399,7 +399,7 @@ export class Player {
       if (b > a || ppf >= 6) ctx.fillRect(X(a), H * 0.12, Math.max(2 * d, X(b + (ppf >= 6 ? 1 : 0)) - X(a)), 7 * d);
       else { ctx.beginPath(); ctx.arc(X(a), H * 0.2, (n.id === this.selId ? 5 : 3.5) * d, 0, Math.PI * 2); ctx.fill(); }
     }
-    // quick markers (Tab): a thin line through the track with a diamond on top
+    // quick markers (\\): a thin line through the track with a diamond on top
     for (const n of this.p.notes) {
       if (!isMarker(n)) continue;
       const a = this.noteStart(n);
@@ -498,7 +498,7 @@ export class Player {
     sync.soon();
   }
 
-  /** Tab: a marker at the frame on screen – no text, playing carries on. */
+  /** \\ (backslash): a marker at the frame on screen – no text, playing carries on. */
   quickMark() {
     if (!this.engine) return;
     const f = this.cur, us = this.frameUs(f);
@@ -544,7 +544,7 @@ export class Player {
       row.onclick = () => this.openNote(n);
       list.appendChild(row);
     }
-    if (!notes.length) list.innerHTML = `<div class="muted" style="padding:14px">${marks ? 'No markers yet. Press Tab while watching to drop one.' : this.p.notes.length ? 'No matching notes' : 'No notes yet. Press N or double-click the picture to add one.'}</div>`;
+    if (!notes.length) list.innerHTML = `<div class="muted" style="padding:14px">${marks ? 'No markers yet. Press \\ (backslash) while watching to drop one.' : this.p.notes.length ? 'No matching notes' : 'No notes yet. Press N or double-click the picture to add one.'}</div>`;
     this._markActive();
     this._renderEditor();
   }
@@ -865,7 +865,7 @@ export class Player {
   _bindKeys() {
     let holdT = null, holdDir = 0, holding = false;
     this._on(window, 'keydown', e => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || $('dlg').open) return;
+      if (keyForControl(e) || $('dlg').open) return;
       const k = e.key;
       if ((k === 'ArrowLeft' || k === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
@@ -917,7 +917,7 @@ export class Player {
           break;
         case k === '?': this.help(); break;
         case (k === 't' || k === 'T') && !ctrl && !e.altKey: e.preventDefault(); this.titleRecorder(); break;
-        case k === 'Tab' && !e.shiftKey && !ctrl && !e.altKey: e.preventDefault(); this.quickMark(); break;
+        case k === '\\' && !ctrl && !e.altKey: e.preventDefault(); this.quickMark(); break;
         case k === 's' || k === 'S': this.toggleMeter(); break;
       }
     });
@@ -995,7 +995,7 @@ export class Player {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
-      ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['Tab', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['\\', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
