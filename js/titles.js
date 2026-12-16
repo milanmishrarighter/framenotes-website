@@ -40,6 +40,8 @@ export function mergeTitles(mine, theirs) {
 
 let onChange = () => {};
 export function onTitlesChanged(fn) { onChange = fn; }
+/** Tells the library badge and an open player (its T marks on the timeline) that the titles changed. */
+const changed = () => { onChange(); window.dispatchEvent(new Event('fn-titles')); };
 
 /** The "Title recorder" box. ctx: { film, projectId, atUs, timecode } when a film is open. Resolves with the saved title or null. */
 export async function recordTitle(ctx = {}) {
@@ -62,7 +64,7 @@ export async function recordTitle(ctx = {}) {
   if (!text) return null;
   const t = await Titles.add(text, ctx);
   flash(`Title saved (${count + 1} in all)`);
-  onChange();
+  changed();
   return t;
 }
 
@@ -91,7 +93,7 @@ export async function showTitles() {
       for (const b of document.querySelectorAll('.titlerow button')) b.onclick = async () => {
         const row = b.closest('.titlerow'), t = list.find(x => x.id === row.dataset.id);
         if (b.dataset.act === 'copy') { await copy(t.text); flash('Title copied'); }
-        else if (row.classList.contains('confirm')) { await Titles.change(t.id, { deleted: true }); row.remove(); onChange(); flash('Title deleted'); const h = document.querySelector('#dlgBody h3'); if (h) h.textContent = `Titles (${document.querySelectorAll('.titlerow').length})`; }
+        else if (row.classList.contains('confirm')) { await Titles.change(t.id, { deleted: true }); row.remove(); changed(); flash('Title deleted'); const h = document.querySelector('#dlgBody h3'); if (h) h.textContent = `Titles (${document.querySelectorAll('.titlerow').length})`; }
         else { row.classList.add('confirm'); b.textContent = 'Delete?'; setTimeout(() => { row.classList.remove('confirm'); b.textContent = '🗑'; }, 3000); }
       };
     },

@@ -10,10 +10,11 @@ import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge, MARK
 import { dialog, choose, prompt, flash, esc, keyForControl } from './ui.js';
 import { openLinkDialog } from './link.js';
 import { HdrScreen, drawable } from './hdrout.js';
-import { recordTitle } from './titles.js';
+import { recordTitle, Titles } from './titles.js';
 
 const $ = id => document.getElementById(id);
-const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4];
+const TITLE_COLOR = '#ffb300';
 
 export class Player {
   constructor(project, file, fileKey, onClose) {
@@ -31,6 +32,7 @@ export class Player {
     this.dpr = window.devicePixelRatio || 1;
     this.sub = { text: null, img: null };
     this.speed = 1;
+    this.titleMarks = [];
     this.dirty = true;
     this.closed = false;
     this.handlers = [];
@@ -410,6 +412,18 @@ export class Player {
       ctx.beginPath(); ctx.moveTo(mx, my - r); ctx.lineTo(mx + r, my); ctx.lineTo(mx, my + r); ctx.lineTo(mx - r, my); ctx.closePath(); ctx.fill();
       ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 1 * d; ctx.stroke();
     }
+    // titles recorded here (T): an amber T badge with a line down through the track
+    for (const t of this.titleMarks) {
+      const a = this._titleFrame(t);
+      if (a < start - 1 || a > start + span + 1) continue;
+      const mx = X(a) + (ppf >= 6 ? ppf / 2 : 0), r = 6 * d, my = H * 0.2;
+      ctx.fillStyle = TITLE_COLOR;
+      ctx.globalAlpha = 0.75; ctx.fillRect(mx - 0.5 * d, my, 1 * d, H * 0.45); ctx.globalAlpha = 1;
+      ctx.fillRect(mx - r, my - r, 2 * r, 2 * r);
+      ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 1 * d; ctx.strokeRect(mx - r, my - r, 2 * r, 2 * r);
+      ctx.fillStyle = '#000'; ctx.font = `bold ${10 * d}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('T', mx, my + 0.5 * d); ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+    }
     // playhead: when close in it covers the whole frame cell
     const x = X(this.cur);
     ctx.fillStyle = '#fff';
@@ -423,7 +437,9 @@ export class Player {
     if (this.hoverX != null) {
       const f = this._timelineFrame(this.hoverX);
       ctx.font = `${11 * d}px ui-monospace, monospace`;
-      const t = FM.timecode(f, this.fps) + '  F ' + f, tw = ctx.measureText(t).width;
+      const near = this.titleMarks.find(t => Math.abs(X(this._titleFrame(t)) - this.hoverX * d) < 8 * d);
+      const t = near ? 'T  ' + (near.text.length > 70 ? near.text.slice(0, 69) + '…' : near.text) : FM.timecode(f, this.fps) + '  F ' + f;
+      const tw = ctx.measureText(t).width;
       const hx = Math.min(W - tw - 6 * d, Math.max(2 * d, this.hoverX * d - tw / 2));
       ctx.fillStyle = 'rgba(0,0,0,.85)'; ctx.fillRect(hx - 3 * d, 3 * d, tw + 6 * d, 14 * d);
       ctx.fillStyle = '#ddd'; ctx.fillText(t, hx, 14 * d);
@@ -474,6 +490,7 @@ export class Player {
     this.quickColor = color ?? Settings.noteColor ?? PALETTE[0];
     this._colors($('quickColors'), () => this.quickColor, c => { this.quickColor = c; });
     $('quick').classList.remove('hidden');
+    $('quickText').focus(); // at once, so the first letter typed is not lost
     setTimeout(() => $('quickText').focus(), 0);
   }
   saveQuick() {
@@ -496,6 +513,13 @@ export class Player {
     await recordTitle({ film: this.p.displayName, projectId: this.p.id, atUs: this.frameUs(this.cur), timecode: FM.timecode(this.cur, this.fps) });
     $('overlay').focus();
     sync.soon();
+  }
+
+  _titleFrame(t) { return FM.usToFrame(t.atUs + this.off, this.fps); }
+  /** Titles recorded in this film, shown as T marks on the timeline. */
+  async _loadTitleMarks() {
+    this.titleMarks = (await Titles.all()).filter(t => t.projectId === this.p.id && t.atUs != null);
+    this._drawTimeline();
   }
 
   /** \\ (backslash): a marker at the frame on screen – no text, playing carries on. */
@@ -614,6 +638,9 @@ export class Player {
     $('player').classList.remove('hidden');
     $('library').classList.add('hidden');
     this._updateLinkBtn();
+    this._loadTitleMarks();
+    this._on(window, 'fn-titles', () => this._loadTitleMarks());
+    this._on(sync, 'titles', () => this._loadTitleMarks());
     this._on(window, 'resize', () => this._resize());
     this._on($('back'), 'click', () => this.close());
     this._on($('bPlay'), 'click', () => this.togglePlay());
@@ -627,7 +654,8 @@ export class Player {
       this._on(el, 'pointerup', up);
       this._on(el, 'pointerleave', () => { if (held) { clearTimeout(t); t = null; this.stopHold(); } });
     }
-    this._on($('bSpeed'), 'click', () => this.cycleSpeed(1));
+    this._on($('bSpeed'), 'click', e => this.cycleSpeed(e.shiftKey ? -1 : 1));
+    this._on($('bSpeed'), 'contextmenu', e => { e.preventDefault(); this.cycleSpeed(-1); });
     this._on($('bIn'), 'click', () => this.markIn());
     this._on($('bOut'), 'click', () => this.markOut());
     this._on($('bNote'), 'click', () => this.quickNote());
@@ -747,14 +775,29 @@ export class Player {
   }
 
   markIn() { this.inMark = this.cur; if (this.outMark != null && this.outMark < this.inMark) this.outMark = null; flash('IN ' + FM.timecode(this.cur, this.fps)); this.dirty = true; this._draw(); }
-  markOut() { this.outMark = this.cur; if (this.inMark != null && this.inMark > this.outMark) { const t = this.inMark; this.inMark = this.outMark; this.outMark = t; } flash('OUT ' + FM.timecode(this.cur, this.fps)); this.dirty = true; this._draw(); }
+  markOut() { this.outMark = this.cur; if (this.inMark != null && this.inMark > this.outMark) { const t = this.inMark; this.inMark = this.outMark; this.outMark = t; } this.dirty = true; this._draw();
+    if (this.inMark != null) this.quickNote(); // IN then OUT: straight to the note box, in the last colour used
+    else flash('OUT ' + FM.timecode(this.cur, this.fps));
+  }
 
+  /** The speed button: each click one step faster, after 4× back to 1×. Right-click / Shift+click goes slower, after 0.25× back to 1×. */
   cycleSpeed(d) {
-    const i = Math.max(0, Math.min(SPEEDS.length - 1, SPEEDS.indexOf(this.speed) + d));
-    this.speed = SPEEDS[i];
-    $('bSpeed').textContent = this.speed + '×';
+    const s = this.speed;
+    const next = d > 0 ? (s >= SPEEDS[SPEEDS.length - 1] ? 1 : SPEEDS.find(x => x > s))
+      : (s <= SPEEDS[0] ? 1 : [...SPEEDS].reverse().find(x => x < s));
+    this.setSpeed(next);
+  }
+  /** [ and ]: one step slower / faster (stops at 0.25× and 4×). */
+  stepSpeed(d) {
+    const i = SPEEDS.indexOf(this.speed);
+    this.setSpeed(SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, (i < 0 ? SPEEDS.indexOf(1) : i) + d))]);
+  }
+  setSpeed(v) {
+    this.speed = v;
+    $('bSpeed').textContent = v + '×';
+    $('bSpeed').classList.toggle('on', v !== 1);
     if (this.playing) { this.pause(); this.play(); }
-    if (this.speed !== 1) flash(`${this.speed}× (sound plays at 1× only)`);
+    flash(v === 1 ? '1× normal speed' : `${v}× (sound plays at 1× only)`);
   }
 
   undoShape() {
@@ -887,7 +930,7 @@ export class Player {
         case k === 'ArrowUp': e.preventDefault(); this.jumpNote(-1); break;
         case k === 'ArrowDown': e.preventDefault(); this.jumpNote(1); break;
         case k === 'i' || k === 'I': this.markIn(); break;
-        case k === 'o' || k === 'O': this.markOut(); break;
+        case k === 'o' || k === 'O': e.preventDefault(); this.markOut(); break;
         case k === 'n' || k === 'N' || k === 'Enter': e.preventDefault(); this.quickNote(); break;
         case /^[1-9]$/.test(k) && !ctrl && !e.altKey: {
           // 1–9: a new note in that colour (or recolour the note box if it is already open)
@@ -904,8 +947,8 @@ export class Player {
         case k === '+' || k === '=': { const c = $('overlay'); this.zoomAt(1.25, c.clientWidth / 2, c.clientHeight / 2); break; }
         case k === '-': { const c = $('overlay'); this.zoomAt(0.8, c.clientWidth / 2, c.clientHeight / 2); break; }
         case k === 'g' || k === 'G': e.preventDefault(); this.goToDialog(); break;
-        case k === '[': this.cycleSpeed(-1); break;
-        case k === ']': this.cycleSpeed(1); break;
+        case k === '[': this.stepSpeed(-1); break;
+        case k === ']': this.stepSpeed(1); break;
         case k === 'm' || k === 'M': { const v = +$('volume').value ? 0 : 1; $('volume').value = v; this.audio.setVolume(v); flash(v ? 'Sound on' : 'Muted'); break; }
         case k === 'p' || k === 'P': $('panelBtn').click(); break;
         case k === 'Home': this.goTo(0); break;
@@ -994,9 +1037,9 @@ export class Player {
   help() {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
-      ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
+      ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT – at OUT the note box opens, in the last colour used'],
       ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['\\', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
-      ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
+      ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed 0.25× – 4× (speed button: click = faster, right-click = slower; both come back to 1×)'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
       <p class="muted small">${this.logLines ? esc(this.logLines.slice(-12).join('\n')).replace(/\n/g, '<br>') : ''}</p>`,
