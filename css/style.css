@@ -133,3 +133,11 @@ dialog .kbd td:first-child { font-family: ui-monospace, Menlo, Consolas, monospa
 .titlerow.confirm [data-act=del] { background: #5a1d1d; color: #fff; }
 .toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 50; background: rgba(20,22,26,.95); color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 14px; box-shadow: 0 4px 18px rgba(0,0,0,.5); pointer-events: none; }
 .toast.hidden { display: none; }
+
+/* top bar: how much of the movie is watched */
+.topbar .progress { flex: 1; min-width: 120px; max-width: 520px; margin: 0 auto; display: flex; align-items: center; gap: 8px; }
+.topbar .progress.hidden { display: none; }
+.progress .ptrack { flex: 1; height: 8px; border-radius: 4px; background: var(--panel2); border: 1px solid var(--line); overflow: hidden; }
+.progress .pfill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), #69f0ae); border-radius: 4px; }
+.progress .ptext { font: 12px ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+@media (max-width: 900px) { .progress .ptext { display: none; } }

@@ -41,7 +41,10 @@
       <div class="title" id="title"></div>
       <button class="tc" id="timecode" title="Go to frame / time (G)">00:00:00:00</button>
       <button class="chip" id="frameInfo" title="Frame rate">F 0</button>
-      <div class="spacer"></div>
+      <div class="progress" id="progress" title="How much of the movie you have watched">
+        <div class="ptrack"><div class="pfill" id="progressFill"></div></div>
+        <span class="ptext" id="progressText">0%</span>
+      </div>
       <button class="chip" id="linkBtn" title="Link the phone version of this movie">📱 Link phone file</button>
       <button class="syncpill" id="sync" title="Sync now">Sync off</button>
       <button class="iconbtn" id="panelBtn" title="Notes panel (P)">☰</button>

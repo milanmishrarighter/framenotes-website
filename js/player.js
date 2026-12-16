@@ -1106,6 +1106,24 @@ export class Player {
     $('timecode').textContent = FM.timecode(this.cur, this.fps);
     $('frameInfo').textContent = `F ${this.cur} / ${Math.max(0, this.engine.totalFrames - 1)} · ${FM.fpsLabel(this.fps)} fps`;
     if (this.selId && !this.playing) this._renderEditor();
+    this._updateProgress();
+  }
+
+  /** Top bar: how much of the movie is watched (where the playhead is) and how much is left. */
+  _updateProgress() {
+    const total = this.engine.totalFrames;
+    if (!isFinite(total) || total < 2) { $('progress').classList.add('hidden'); return; }
+    const done = Math.min(1, Math.max(0, this.cur / (total - 1)));
+    const leftS = Math.round((total - 1 - this.cur) / this.fps);
+    const key = Math.round(done * 1000) + ':' + leftS;
+    if (key === this._progKey) return;
+    this._progKey = key;
+    const pct = (done * 100).toFixed(1).replace(/\.0$/, '');
+    const left = leftS >= 3600 ? `${Math.floor(leftS / 3600)}h ${String(Math.floor(leftS / 60) % 60).padStart(2, '0')}m` : `${Math.floor(leftS / 60)}m ${String(leftS % 60).padStart(2, '0')}s`;
+    $('progress').classList.remove('hidden');
+    $('progressFill').style.width = (done * 100) + '%';
+    $('progressText').textContent = `${pct}% watched · ${left} left`;
+    $('progress').title = `${pct}% of the movie watched, ${(100 - done * 100).toFixed(1).replace(/\.0$/, '')}% (${left}) left`;
   }
 
   _loading(text) {
