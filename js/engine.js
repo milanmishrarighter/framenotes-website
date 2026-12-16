@@ -132,6 +132,18 @@ export class FrameEngine {
     if (keep >= 0) this._want(keep, false);
   }
 
+  /** Throws away every cached picture and makes the one on screen again (after a graphics reset). */
+  _rebuild() {
+    if (this.closed) return;
+    const keep = this.shown;
+    if (this.placeholder) { this.placeholder.close(); this.placeholder = null; }
+    for (const b of this.cache.values()) b.close();
+    this.cache.clear();
+    if (this.sharp) { this.sharp.bmp.close(); this.sharp = null; }
+    this.nextOut = -1; this.cursor = null;
+    if (keep >= 0) this._want(keep, false);
+  }
+
   /** True when cached frames are HDR for the HDR screen (drawn by the player through hdrout.js). */
   get hdrScreen() { return this.hdr && this.hdr === this.hdrOut ? this.hdrOut : null; }
 
@@ -357,6 +369,16 @@ export class FrameEngine {
     const timed = make => { const t = performance.now(); return Promise.resolve(make()).then(b => { this._statConvert(performance.now() - t); return b; }); };
     if (!conv) return timed(plain);
     const job = (this._hdrChain || Promise.resolve()).then(() => timed(() => conv.convert(frame, w, h))).catch(e => {
+      if (conv.lost && conv !== this.hdrOut && (this.gpuResets || 0) < 4) {
+        // the graphics driver reset (often: out of graphics memory) – a new converter, and the cached
+        // pictures (which lived in graphics memory) are made again
+        this.gpuResets = (this.gpuResets || 0) + 1;
+        this.log(`frames: graphics reset (${this.gpuResets}) – HDR conversion restarted, frames made again`);
+        if (this.hdr === conv) this.hdr = null;
+        setTimeout(() => this._rebuild(), 0);
+        const c2 = this._hdrConverter(frame);
+        return c2 ? c2.convert(frame, w, h) : plain();
+      }
       if (this.hdr && this.hdr === this.hdrOut) {
         // HDR output failed: carry on with the ordinary tone-mapped conversion
         this.log('frames: HDR-screen conversion failed (' + e.message + ')');

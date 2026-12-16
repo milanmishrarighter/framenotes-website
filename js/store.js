@@ -63,6 +63,9 @@ export const Settings = {
   set noteColor(v) { try { localStorage.setItem('fn_note_color', String(v | 0)); } catch (e) {} },
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
+  /** The automatic frame cache (MB): 1.5 GB, smaller after the page died while a film was open. */
+  get autoCacheMB() { try { return +(localStorage.getItem('fn_cache_auto') || 0) || 1536; } catch (e) { return 1536; } },
+  set autoCacheMB(v) { try { localStorage.setItem('fn_cache_auto', String(v)); } catch (e) {} },
 };
 
 /** A token passed in the page link (#token=...) is stored once and removed from the address bar. */

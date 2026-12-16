@@ -160,7 +160,7 @@ async function settings() {
     body: `<label class="field">GitHub token (fine-grained, Contents: read and write on the notes repo)
         <input id="sToken" type="password" value="${esc(Settings.token)}" placeholder="github_pat_…" autocomplete="off"></label>
       <label class="field">Notes repository<input id="sRepo" value="${esc(Settings.repo)}"></label>
-      <label class="field">Frame cache (MB, 0 = automatic)<input id="sCache" type="number" min="0" step="256" value="${Settings.cacheMB}"></label>
+      <label class="field">Frame cache (MB, 0 = automatic – now ${Settings.autoCacheMB} MB)<input id="sCache" type="number" min="0" step="256" value="${Settings.cacheMB}"></label>
       <label class="field">HDR look on an ordinary screen<select id="sHdrLook">
         <option value="vlc" ${Settings.hdrLook !== 'mpv' ? 'selected' : ''}>VLC / PotPlayer</option>
         <option value="mpv" ${Settings.hdrLook === 'mpv' ? 'selected' : ''}>mpv (libplacebo)</option></select></label>

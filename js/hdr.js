@@ -118,6 +118,8 @@ export class HdrConverter {
     const gl = this.canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false });
     if (!gl) throw new Error('WebGL2 not available');
     this.gl = gl;
+    // the graphics driver can reset (out of graphics memory, driver hiccup): the engine then starts a new converter
+    this.canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); this.lost = true; });
     const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
     const pr = gl.createProgram();
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
@@ -309,6 +311,7 @@ export class HdrConverter {
   async convert(frame, outW, outH) {
     await this._loadLut();
     const gl = this.gl;
+    if (this.lost || gl.isContextLost()) { this.lost = true; throw new Error('graphics reset'); }
     const W = outW || frame.displayWidth, H = outH || frame.displayHeight;
     const plan = RAW[frame.format];
     if (this.useRaw == null) await this._choosePath(frame, plan); // uses a small canvas: size it after

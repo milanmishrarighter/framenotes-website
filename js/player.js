@@ -62,7 +62,7 @@ export class Player {
     const m = this.media;
     const fpsOverride = await Store.get('fps:' + this.fileKey);
     if (fpsOverride) m.fps = fpsOverride;
-    const budget = (Settings.cacheMB || 3072) * 1048576;
+    const budget = this._cacheBudgetMB() * 1048576;
     const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
     // screen in HDR mode: HDR films shown in real HDR, like PotPlayer. Set up for every film – many
     // files only say they are HDR inside the video stream, which shows in the first decoded frame.
@@ -908,6 +908,8 @@ export class Player {
   _bindKeys() {
     let holdT = null, holdDir = 0, holding = false;
     this._on(window, 'keydown', e => {
+      // ↑ ↓ do nothing in the player (not even on a focused volume / brightness slider); text boxes keep them
+      if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !$('dlg').open && !(e.target.tagName === 'TEXTAREA' || e.target.isContentEditable || (e.target.tagName === 'INPUT' && e.target.type !== 'range'))) { e.preventDefault(); return; }
       if (keyForControl(e) || $('dlg').open) return;
       const k = e.key;
       if ((k === 'ArrowLeft' || k === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -927,8 +929,6 @@ export class Player {
         case k === 'ArrowRight' && ctrl: e.preventDefault(); this.step(Math.round(this.fps * 10)); break;
         case k === ',' : this.step(-1); break;
         case k === '.' : this.step(1); break;
-        case k === 'ArrowUp': e.preventDefault(); this.jumpNote(-1); break;
-        case k === 'ArrowDown': e.preventDefault(); this.jumpNote(1); break;
         case k === 'i' || k === 'I': this.markIn(); break;
         case k === 'o' || k === 'O': e.preventDefault(); this.markOut(); break;
         case k === 'n' || k === 'N' || k === 'Enter': e.preventDefault(); this.quickNote(); break;
@@ -1037,7 +1037,7 @@ export class Player {
   help() {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
-      ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT – at OUT the note box opens, in the last colour used'],
+      ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['I / O', 'Mark IN / OUT – at OUT the note box opens, in the last colour used'],
       ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['\\', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed 0.25× – 4× (speed button: click = faster, right-click = slower; both come back to 1×)'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
@@ -1102,6 +1102,28 @@ export class Player {
     }
   }
 
+  /**
+   * Frame cache size. If the page died while a film was open last time (out of graphics memory is the
+   * usual reason), the automatic size is halved for good (down to 512 MB). A film being open is noted
+   * with a heartbeat, so a second tab playing a film is not taken for a crash.
+   */
+  _cacheBudgetMB() {
+    let tab; try { tab = sessionStorage.getItem('fn_tab') || String(Math.random()).slice(2); sessionStorage.setItem('fn_tab', tab); } catch (e) { tab = 'x'; }
+    let open = null; try { open = JSON.parse(localStorage.getItem('fn_film_open') || 'null'); } catch (e) {}
+    const crashed = open && (open.tab === tab || Date.now() - open.beat > 20000);
+    if (crashed && !Settings.cacheMB && Settings.autoCacheMB > 512) {
+      Settings.autoCacheMB = Math.max(512, Math.round(Settings.autoCacheMB / 2 / 128) * 128);
+      this.crashNote = `The page closed unexpectedly last time – frame cache lowered to ${Settings.autoCacheMB} MB to keep it stable`;
+      this.log('frames: ' + this.crashNote);
+      setTimeout(() => flash(this.crashNote, 6000), 1500);
+    }
+    const beat = () => { try { localStorage.setItem('fn_film_open', JSON.stringify({ tab, beat: Date.now() })); } catch (e) {} };
+    beat(); this.beatT = setInterval(beat, 5000);
+    this._on(window, 'pagehide', () => this._filmClosed());
+    return Settings.cacheMB || Settings.autoCacheMB;
+  }
+  _filmClosed() { clearInterval(this.beatT); try { localStorage.removeItem('fn_film_open'); } catch (e) {} }
+
   _updateTime() {
     $('timecode').textContent = FM.timecode(this.cur, this.fps);
     $('frameInfo').textContent = `F ${this.cur} / ${Math.max(0, this.engine.totalFrames - 1)} · ${FM.fpsLabel(this.fps)} fps`;
@@ -1155,6 +1177,7 @@ export class Player {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this._filmClosed();
     if (this.engine) { Store.set('pos:' + this.fileKey, this.cur); await this.flush(); }
     for (const [el, ev, fn, opt] of this.handlers) el.removeEventListener(ev, fn, opt);
     if (this.audio) this.audio.close();
