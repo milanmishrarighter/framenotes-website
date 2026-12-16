@@ -55,8 +55,14 @@ export function prompt(title, value, hint) {
 
 let flashT = null;
 export function flash(text, ms = 1300) {
-  const f = $('flash');
-  if (!f) return;
+  // over the picture in the player; otherwise (main page, or a dialog is open) a toast at the bottom
+  const d = $('dlg');
+  let f = $('flash');
+  if ((d && d.open) || !f || f.offsetParent === null) {
+    const host = d && d.open ? d : document.body;
+    f = host.querySelector(':scope > .toast');
+    if (!f) { f = document.createElement('div'); f.className = 'toast hidden'; host.appendChild(f); }
+  }
   f.textContent = text;
   f.classList.remove('hidden');
   clearTimeout(flashT);

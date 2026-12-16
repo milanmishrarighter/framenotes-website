@@ -5,6 +5,7 @@ import { keyFor, idForKey, newProject, projectKeys, FM } from './model.js';
 import { Player } from './player.js';
 import { linkProjects, openLinkDialog } from './link.js';
 import { dialog, choose, esc } from './ui.js';
+import { Titles, recordTitle, showTitles, onTitlesChanged } from './titles.js';
 
 const $ = id => document.getElementById(id);
 let player = null;
@@ -215,6 +216,17 @@ function init() {
     openHandle(h || { file: item.getAsFile() });
   };
   $('libSettings').onclick = settings;
+  // title recorder: the T button lists every title; the T key records one (in the player too, where it pauses)
+  const titlesCount = async () => { const n = (await Titles.all()).length; $('titlesCount').textContent = n ? String(n) : ''; };
+  onTitlesChanged(() => { titlesCount(); sync.soon(); });
+  sync.addEventListener('titles', titlesCount);
+  titlesCount();
+  $('libTitles').onclick = () => showTitles();
+  document.addEventListener('keydown', e => {
+    if (player || $('dlg').open || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.key === 't' || e.key === 'T') { e.preventDefault(); recordTitle(); }
+  });
   $('libSync').onclick = syncClicked;
   sync.addEventListener('change', () => { syncPill($('libSync')); syncPill($('sync')); });
   sync.addEventListener('updated', () => { if (player) player.reload(); else renderLibrary(); });

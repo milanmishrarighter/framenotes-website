@@ -120,3 +120,16 @@ dialog .kbd td:first-child { font-family: ui-monospace, Menlo, Consolas, monospa
 .note.marker .dot { border-radius: 2px; transform: rotate(45deg) scale(.85); }
 .note.marker .nx.empty { color: #7fefff; font-style: normal; }
 .markfilter { color: #7fefff; }
+
+.titlesbtn { font-weight: 800; font-family: Georgia, 'Times New Roman', serif; font-size: 18px; position: relative; color: #ffd740; }
+.titlesbtn .tcount { position: absolute; top: -2px; right: -4px; background: #ffd740; color: #111; font: 700 10px/14px system-ui, sans-serif; min-width: 14px; padding: 0 3px; border-radius: 7px; }
+.titlesbtn .tcount:empty { display: none; }
+.titlelist { max-height: 60vh; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.titlerow { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 8px 6px; border-bottom: 1px solid #2a2f36; }
+.titlerow.hidden { display: none; }
+.titlerow .ttext { font-size: 15px; white-space: pre-wrap; word-break: break-word; }
+.titlerow .tmeta { grid-column: 1; font-size: 12px; color: var(--muted); }
+.titlerow .tbtns { grid-column: 2; grid-row: 1 / span 2; display: flex; gap: 4px; align-items: center; }
+.titlerow.confirm [data-act=del] { background: #5a1d1d; color: #fff; }
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 50; background: rgba(20,22,26,.95); color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 14px; box-shadow: 0 4px 18px rgba(0,0,0,.5); pointer-events: none; }
+.toast.hidden { display: none; }

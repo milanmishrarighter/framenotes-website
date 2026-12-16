@@ -2,6 +2,7 @@
 // No server of our own: the browser talks to GitHub's API with your token. Every change is a commit.
 import { Store, Settings } from './store.js';
 import { merge, syncable, normalize } from './model.js';
+import { Titles, mergeTitles } from './titles.js';
 
 const API = 'https://api.github.com';
 
@@ -129,7 +130,42 @@ export class Sync extends EventTarget {
       } else meta[id] = { sha, hash: h };
     }
     await Store.set('syncmeta', meta);
+    if (await this._syncTitles()) { changed++; this.dispatchEvent(new Event('titles')); }
     if (changed) this.dispatchEvent(new Event('updated'));
+    return changed;
+  }
+
+  /** titles.json: every YouTube title idea from the title recorder (T), merged both ways. Returns true if ours changed. */
+  async _syncTitles() {
+    const path = `/repos/${Settings.repo}/contents/titles.json`;
+    const meta = (await Store.get('titlesmeta')) || {};
+    const local = await Titles.raw();
+    let sha = null, changed = false;
+    const pull = async () => {
+      const r = await gh(path);
+      if (!r) return null;
+      const text = r.encoding === 'base64' && r.content ? b64decode(r.content) : b64decode((await gh(`/repos/${Settings.repo}/git/blobs/${r.sha}`)).content);
+      return { list: (JSON.parse(text).titles) || [], sha: r.sha };
+    };
+    const got = await pull();
+    const sig = l => l.map(t => t.id + ':' + (t.updatedAt || 0)).sort().join();
+    let same = false;
+    if (got) { sha = got.sha; if (got.sha !== meta.sha && mergeTitles(local, got.list)) { changed = true; await Titles.save(local); } same = sig(local) === sig(got.list); }
+    const body = () => b64encode(JSON.stringify({ format: 'framenotes-titles', version: 1, titles: local }, null, 1));
+    const h = hash(body());
+    if (local.length && !same && (h !== meta.hash || !sha)) {
+      const put = s => gh(path, { method: 'PUT', body: JSON.stringify({ message: `titles: ${local.filter(t => !t.deleted).length} (website)`, content: body(), ...(s ? { sha: s } : {}) }) });
+      let r;
+      try { r = await put(sha); }
+      catch (e) {
+        if (e.status !== 409 && e.status !== 422) throw e;
+        const again = await pull();
+        if (again && mergeTitles(local, again.list)) { changed = true; await Titles.save(local); }
+        r = await put(again && again.sha);
+      }
+      sha = r.content.sha;
+    }
+    await Store.set('titlesmeta', { sha, hash: hash(body()) });
     return changed;
   }
 

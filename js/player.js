@@ -10,6 +10,7 @@ import { FM, PALETTE, css, newNote, noteTitle, sortNotes, fileEntry, merge, MARK
 import { dialog, choose, prompt, flash, esc } from './ui.js';
 import { openLinkDialog } from './link.js';
 import { HdrScreen, drawable } from './hdrout.js';
+import { recordTitle } from './titles.js';
 
 const $ = id => document.getElementById(id);
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
@@ -489,6 +490,14 @@ export class Player {
     flash('Note saved');
     return n;
   }
+  /** T: pause, and note a YouTube title idea (with the film and frame it came from). */
+  async titleRecorder() {
+    if (this.playing) this.pause();
+    await recordTitle({ film: this.p.displayName, projectId: this.p.id, atUs: this.frameUs(this.cur), timecode: FM.timecode(this.cur, this.fps) });
+    $('overlay').focus();
+    sync.soon();
+  }
+
   /** Tab: a marker at the frame on screen – no text, playing carries on. */
   quickMark() {
     if (!this.engine) return;
@@ -907,6 +916,7 @@ export class Player {
           else if (this.view.scale > 1) this.setView({ scale: 1, cx: 0.5, cy: 0.5 });
           break;
         case k === '?': this.help(); break;
+        case (k === 't' || k === 'T') && !ctrl && !e.altKey: e.preventDefault(); this.titleRecorder(); break;
         case k === 'Tab' && !e.shiftKey && !ctrl && !e.altKey: e.preventDefault(); this.quickMark(); break;
         case k === 's' || k === 'S': this.toggleMeter(); break;
       }
@@ -985,7 +995,7 @@ export class Player {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['↑ ↓', 'Previous / next note'], ['I / O', 'Mark IN / OUT (range note)'],
-      ['Tab', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
+      ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['Tab', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
       ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
