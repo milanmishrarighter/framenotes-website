@@ -760,9 +760,11 @@ export class Player {
       const e = this.engine; if (!e) return;
       const s = e.liveStats();
       if (!s) { m.classList.remove('bad'); m.textContent = e.lastPlayStats ? 'Last play: ' + e.lastPlayStats.replace(/; /g, '\n').replace(/, (late|frames ready)/g, ',\n$1') : 'Play the film to measure it'; return; }
-      const bad = s.fps < this.fps * 0.9 || s.ahead < 4;
+      const want = this.fps * s.rate / s.stride; // pictures per second that should be shown
+      const bad = s.fps < want * 0.9 || s.ahead < 4;
       m.classList.toggle('bad', bad);
-      m.textContent = `${s.fps.toFixed(1)} / ${this.fps.toFixed(3)} fps   ready ahead ${s.ahead}\n` +
+      const thin = s.stride > 1 ? `   (${s.rate}×: every ${s.stride === 2 ? '2nd' : s.stride === 3 ? '3rd' : s.stride + 'th'} frame)` : s.rate !== 1 ? `   (${s.rate}×: every frame)` : '';
+      m.textContent = `${s.fps.toFixed(1)} / ${want.toFixed(1)} fps${thin}   ready ahead ${s.ahead}\n` +
         `conversion ${s.conv.toFixed(1)} ms/frame   skipped ${s.skipped}   late ${s.late}×\n` +
         `waiting: decoder ${(s.waitDecoder / 1000).toFixed(1)} s · conversion ${(s.waitConvert / 1000).toFixed(1)} s · file ${(s.readMs / 1000).toFixed(1)} s`;
     };

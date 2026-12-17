@@ -91,14 +91,22 @@ export class FrameEngine {
       let far = -1, farDist = -1;
       for (const k of this.cache.keys()) {
         if (k === this.shown) continue;
-        const d = Math.abs(k - this.focus);
+        const d = this._dist(k);
         if (d > farDist) { farDist = d; far = k; }
       }
-      if (far < 0 || Math.abs(f - this.focus) >= farDist) { bmp.close(); return false; }
+      if (far < 0 || this._dist(f) >= farDist) { bmp.close(); return false; }
       this.cache.get(far).close(); this.cache.delete(far);
     }
     this.cache.set(f, bmp);
     return true;
+  }
+
+  /** How far a cached frame is from where the picture is going: frames already passed count 3× while moving. */
+  _dist(k) {
+    const d = k - this.focus;
+    if (this.mode === PLAY || this.mode === FWD) return d < 0 ? -d * 3 : d;
+    if (this.mode === BACK) return d > 0 ? d * 3 : -d;
+    return Math.abs(d);
   }
 
   /** Draws frame f now if cached. */
@@ -202,8 +210,10 @@ export class FrameEngine {
   // ------------------------------------------------------------------ planner
 
   _missing(f) { return f >= 0 && f < this.totalFrames && !this.holes.has(f) && !this.cache.has(f); }
-  _firstMissing(a, b) { for (let x = Math.max(0, a); x <= Math.min(b, this.totalFrames - 1); x++) if (this._missing(x)) return x; return -1; }
-  _lastMissing(a, b) { for (let x = Math.min(b, this.totalFrames - 1); x >= Math.max(0, a); x--) if (this._missing(x)) return x; return -1; }
+  _firstMissing(a, b, k = 1) { for (let x = Math.max(0, a); x <= Math.min(b, this.totalFrames - 1); x++) if ((k <= 1 || x % k === 0) && this._missing(x)) return x; return -1; }
+  _lastMissing(a, b, k = 1) { for (let x = Math.min(b, this.totalFrames - 1); x >= Math.max(0, a); x--) if ((k <= 1 || x % k === 0) && this._missing(x)) return x; return -1; }
+  /** Frames kept while playing fast: every k-th (k = this.stride, chosen by _adapt). */
+  get _k() { return this.mode === PAUSED ? 1 : (this.stride || 1); }
 
   /** A full-size copy of frame f (for zooming in while paused). */
   requestSharp(f) {
@@ -229,14 +239,17 @@ export class FrameEngine {
       m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: Math.max(f - back, m - 200) };
       m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
     } else if (this.mode === PLAY || this.mode === FWD) {
-      const ahead = Math.min(96, Math.floor(slots / 2));
-      const m = this._firstMissing(f, f + ahead); if (m >= 0) return { lo: m, hi: f + ahead, keepFrom: m };
+      // fast playing: further ahead, and only the frames that will be shown (every k-th)
+      const k = this._k, r = Math.max(1, this.mode === PLAY ? (this.rate || 1) : (this.scanSpeed || 1));
+      const ahead = Math.min(Math.round(96 * r), Math.floor(slots * (r > 1 ? 0.7 : 0.5)) * k);
+      const m = this._firstMissing(f, f + ahead, k); if (m >= 0) return { lo: m, hi: f + ahead, keepFrom: m, k };
     } else if (this.mode === BACK) {
-      const behind = Math.max(16, Math.floor(slots * 0.6));
-      const hi = this._lastMissing(f - behind, f);
+      const k = this._k;
+      const behind = Math.max(16, Math.floor(slots * 0.6)) * k;
+      const hi = this._lastMissing(f - behind, f, k);
       // nearest frames first: the decoder only goes forwards, so a big chunk would deliver the frame
       // needed next last of all
-      if (hi >= 0) { const chunk = hi >= f - 2 * this.fps ? Math.max(8, Math.round(this.fps / 2)) : Math.round(this.fps * 2); return { lo: Math.max(f - behind, hi - chunk + 1, 0), hi, keepFrom: Math.max(f - behind, hi - chunk * 4) }; }
+      if (hi >= 0) { const chunk = hi >= f - 2 * this.fps ? Math.max(8, Math.round(this.fps / 2)) : Math.round(this.fps * 2); return { lo: Math.max(f - behind, hi - chunk * k + 1, 0), hi, keepFrom: Math.max(f - behind, hi - chunk * 4 * k), k }; }
     }
     return null;
   }
@@ -256,7 +269,9 @@ export class FrameEngine {
     while (this.decoder.decodeQueueSize > 6 || this.pendingBitmaps > 6) {
       const t = performance.now(), dec = this.decoder.decodeQueueSize > 6;
       await new Promise(r => setTimeout(r, 2));
-      if (st && this.st === st) { if (dec) st.waitDecoder += performance.now() - t; else st.waitConvert += performance.now() - t; }
+      const w = performance.now() - t;
+      if (dec) this.waitDecAll = (this.waitDecAll || 0) + w; else this.waitConvAll = (this.waitConvAll || 0) + w;
+      if (st && this.st === st) { if (dec) st.waitDecoder += w; else st.waitConvert += w; }
     }
   }
 
@@ -345,7 +360,7 @@ export class FrameEngine {
       return;
     }
     let want = false;
-    if (job) want = (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx)) || (job.approx && !this.storedApprox);
+    if (job) want = (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx) && !(job.k > 1 && idx % job.k !== 0)) || (job.approx && !this.storedApprox);
     else want = !this.cache.has(idx) && Math.abs(idx - this.focus) < this.maxFrames / 2;
     if (!want) { frame.close(); return; }
     if (job && job.approx) this.storedApprox = true;
@@ -474,6 +489,7 @@ export class FrameEngine {
     const step = () => {
       if (this.closed || this.mode === PAUSED) { this._ticking = false; return; }
       const now = performance.now();
+      this._adapt(now);
       if (this.mode === PLAY) this._playTick(now);
       else this._scanTick(now, this.mode === FWD ? 1 : -1);
       this.lastTick = now;
@@ -503,10 +519,11 @@ export class FrameEngine {
    * runs slower instead of jumping ahead to catch up.
    */
   _scanTick(now, dir) {
-    const cur = this.shown, next = cur + dir;
+    const cur = this.shown, k = this._k;
+    const next = k <= 1 ? cur + dir : dir > 0 ? (Math.floor(cur / k) + 1) * k : (Math.ceil(cur / k) - 1) * k;
     if (next < 0 || next >= this.totalFrames) return;
     if (this.focus !== cur) { this.focus = cur; this._signal(); }
-    const interval = 1000 / (this.fps * (this.scanSpeed || 1));
+    const interval = 1000 * (next - cur) * dir / (this.fps * (this.scanSpeed || 1));
     if (this.scanDue == null) this.scanDue = this.scanStart + interval;
     if (now < this.scanDue - 2) return;
     if (!this.cache.has(next)) return; // decoder behind: wait for the frame
@@ -516,6 +533,46 @@ export class FrameEngine {
     // the next frame is due one interval later – but never earlier than half an interval from now,
     // so a late frame isn't followed by a burst
     this.scanDue = Math.max(this.scanDue + interval, now + interval * 0.5);
+  }
+
+  /**
+   * Faster than 1×: if this computer can't make every frame in time, keep every k-th frame only
+   * (evenly spaced, like VLC/mpv drop frames at high speeds) – the picture keeps moving smoothly
+   * instead of stopping and jumping. k follows the measured conversion time, and goes up while the
+   * picture still falls behind (decoder too slow), back down once it keeps up.
+   */
+  _adapt(now) {
+    const r = this.mode === PLAY ? (this.rate || 1) : (this.mode === FWD || this.mode === BACK) ? (this.scanSpeed || 1) : 1;
+    if (r <= 1) { if (this.stride !== 1) { this.stride = 1; this.lateK = 1; } return; }
+    if (this.lastAdapt && now - this.lastAdapt < 250) return;
+    this.lastAdapt = now;
+    const perS = this.fps * r; // frames per second of real time
+    const conv = this.convAvg || 0;
+    const need = Math.max(1, Math.ceil(perS * conv * 1.3 / 1000)); // conversions run one after another
+    // still behind while frames wait for conversion: one more step; caught up for 3 s: one step less.
+    // (Behind because the decoder is slow: leaving frames out doesn't help – it has to decode them all.)
+    const behind = this.mode === PLAY ? (this.focus - this.shown) : 0;
+    const k0 = this.stride || 1;
+    this.lateK = this.lateK || 1;
+    const dConv = (this.waitConvAll || 0) - (this.lastConvWait || 0), dDec = (this.waitDecAll || 0) - (this.lastDecWait || 0);
+    this.lastConvWait = this.waitConvAll || 0; this.lastDecWait = this.waitDecAll || 0;
+    if (behind > 3 * k0) {
+      if (!this.lateSince) this.lateSince = now;
+      else if (now - this.lateSince > 500) {
+        if (dConv > dDec) this.lateK = Math.min(6, this.lateK + 1);
+        else if (!this.decSlowSaid) { this.decSlowSaid = true; this.log(`frames: ${r}× – the decoder can't keep up at this speed`); }
+        this.lateSince = now;
+      }
+      this.okSince = 0;
+    }
+    else { this.lateSince = 0; if (!this.okSince) this.okSince = now; else if (now - this.okSince > 3000 && this.lateK > 1) { this.lateK--; this.okSince = now; } }
+    const k = Math.min(6, Math.max(need, this.lateK));
+    if (k !== k0) {
+      this.stride = k;
+      this.log(`frames: ${r}× – ${k === 1 ? 'every frame' : `every ${k === 2 ? '2nd' : k === 3 ? '3rd' : k + 'th'} frame`} (making a frame takes ${conv.toFixed(1)} ms)`);
+      if (this.onStride) this.onStride(k);
+      this._signal();
+    }
   }
 
   // ------------------------------------------------------------------ playback measurements
@@ -537,7 +594,8 @@ export class FrameEngine {
   _statShown(cur, pick) {
     const st = this.st; if (!st) return;
     st.shown++;
-    if (cur >= 0 && pick > cur + 1) st.skipped += pick - cur - 1;
+    const k = this._k; // frames left out on purpose at high speed are not counted as skipped
+    if (cur >= 0 && pick > cur + k) st.skipped += pick - cur - k;
     st.recent.push(performance.now()); if (st.recent.length > 48) st.recent.shift();
   }
 
@@ -548,15 +606,17 @@ export class FrameEngine {
     if (st.due0 == null) st.due0 = target;
     st.dueLast = target;
     // how many frames are ready beyond the one on screen
-    let a = 0; while (a < 200 && this.cache.has(this.shown + 1 + a)) a++;
+    const k = this._k, g0 = (Math.floor(this.shown / k) + 1) * k;
+    let a = 0; while (a < 200 && this.cache.has(g0 + a * k)) a++;
     st.ahead = a;
     if (now - st.t0 > 1500) st.aheadMin = Math.min(st.aheadMin, a);
-    const late = target - this.shown >= 2;
+    const late = target - this.shown >= k + 1;
     if (late && !st.lateSince) { st.lateSince = now; st.lateTimes++; }
     if (!late && st.lateSince) { const d = now - st.lateSince; st.lateMs += d; st.lateLongest = Math.max(st.lateLongest, d); st.lateSince = 0; }
   }
 
   _statConvert(ms) {
+    this.convAvg = this.convAvg == null ? ms : this.convAvg * 0.9 + ms * 0.1;
     const st = this.st; if (!st) return;
     st.convN++; st.convMs += ms; st.convMax = Math.max(st.convMax, ms);
     st.conv.push(ms); if (st.conv.length > 24) st.conv.shift();
@@ -567,7 +627,7 @@ export class FrameEngine {
     const st = this.st; if (!st || this.mode !== PLAY) return null;
     const r = st.recent, fps = r.length > 1 ? (r.length - 1) * 1000 / (r[r.length - 1] - r[0]) : 0;
     const conv = st.conv.length ? st.conv.reduce((a, c) => a + c, 0) / st.conv.length : 0;
-    return { fps, ahead: st.ahead || 0, conv, skipped: st.skipped, late: st.lateTimes, waitDecoder: st.waitDecoder, waitConvert: st.waitConvert, readMs: st.readMs };
+    return { fps, stride: this._k, rate: this.rate || 1, ahead: st.ahead || 0, conv, skipped: st.skipped, late: st.lateTimes, waitDecoder: st.waitDecoder, waitConvert: st.waitConvert, readMs: st.readMs };
   }
 
   _statsEnd() {
