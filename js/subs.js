@@ -300,7 +300,24 @@ export class Subtitles {
     this.pgs = new PgsDecoder();
     this.gen = 0;
     this.current = { text: null, img: null };
+    // timing fix: a line written for time c shows at c × scale + delay (ms); kept per subtitle choice
+    this.delay = 0; this.scale = 1; this.anchors = [];
   }
+
+  async _loadSync() {
+    const v = await Store.get(`subsync:${this.key}:${this.selected}`);
+    this.delay = (v && v.delay) || 0; this.scale = (v && v.scale) || 1; this.anchors = (v && v.anchors) || [];
+    this.lastIdx = -2; this.lastMs = -1;
+    this.onChange && this.onChange();
+  }
+  setSync(delay, scale = this.scale, anchors = this.anchors) {
+    this.delay = Math.round(delay); this.scale = scale; this.anchors = anchors;
+    this.lastIdx = -2; this.lastMs = -1;
+    Store.set(`subsync:${this.key}:${this.selected}`, { delay: this.delay, scale: this.scale, anchors });
+    this.onChange && this.onChange();
+  }
+  /** Where a line shows on the film (ms). */
+  shownAt(cueMs) { return cueMs * this.scale + this.delay; }
 
   async restore() {
     const saved = await Store.get('subsel:' + this.key);
@@ -314,7 +331,9 @@ export class Subtitles {
   _set(cues, image, sel, label) {
     this.cues = cues; this.image = image; this.selected = sel; this.label = label;
     this.pgs = new PgsDecoder(); this.lastIdx = -2; this.lastMs = -1;
+    this.delay = 0; this.scale = 1; this.anchors = [];
     this.onChange && this.onChange();
+    if (sel !== 'off') this._loadSync();
   }
 
   off() { this.gen++; Store.set('subsel:' + this.key, 'off'); this._set([], false, 'off', 'Off'); }
@@ -352,6 +371,7 @@ export class Subtitles {
   /** What to show at media time ms: { text } or { img } (async for pictures). */
   async at(ms) {
     const c = this.cues;
+    ms = Math.round((ms - this.delay) / this.scale);
     if (!c.length) return { text: null, img: null };
     let lo = 0, hi = c.length - 1, found = -1;
     while (lo <= hi) { const m = (lo + hi) >> 1; if (c[m].startMs <= ms) { found = m; lo = m + 1; } else hi = m - 1; }

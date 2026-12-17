@@ -983,6 +983,9 @@ export class Player {
           else if (this.view.scale > 1) this.setView({ scale: 1, cx: 0.5, cy: 0.5 });
           break;
         case k === '?': this.help(); break;
+        case (k === 'h' || k === 'H') && !ctrl && !e.altKey: this.subShift(e.shiftKey ? -1000 : -100); break;
+        case (k === 'j' || k === 'J') && !ctrl && !e.altKey: this.subShift(e.shiftKey ? 1000 : 100); break;
+        case (k === 'l' || k === 'L') && !ctrl && !e.altKey: e.preventDefault(); this.subSyncHere(); break;
         case (k === 't' || k === 'T') && !ctrl && !e.altKey: e.preventDefault(); this.titleRecorder(); break;
         case k === '\\' && !ctrl && !e.altKey: e.preventDefault(); this.quickMark(); break;
         case k === 's' || k === 'S': this.toggleMeter(); break;
@@ -1041,9 +1044,11 @@ export class Player {
     for (const t of s.tracks) items.push({ label: subLabel(t), value: 'track:' + t.number, sel: s.selected === 'track:' + t.number });
     if (s.selected === 'file') items.push({ label: 'From file (loaded)', value: 'file', sel: true });
     items.push({ label: 'Load subtitle file (.srt, .ass, .vtt)…', value: 'load' });
+    if (s.cues.length) items.push({ label: `⏱ Timing…  (${this._subSyncText()})`, value: 'sync' });
     const v = await choose(s.tracks.length ? 'Subtitles' : 'Subtitles (none in this file)', items);
     if (v == null || v === 'file') return;
     if (v === 'off') { s.off(); return; }
+    if (v === 'sync') { this.subSyncDialog(); return; }
     if (v === 'load') {
       const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.srt,.ass,.ssa,.vtt,.sub,text/*';
       inp.onchange = async () => { try { const n = await s.loadFile(inp.files[0]); flash(`Subtitles loaded (${n})`); } catch (e) { flash(e.message, 4000); } };
@@ -1058,12 +1063,79 @@ export class Player {
     } catch (e) { flash(e.message, 4000); }
   }
 
+  _subSyncText() {
+    const s = this.subs, d = s.delay / 1000;
+    return (d === 0 ? 'on time' : `${d > 0 ? '+' : ''}${d.toFixed(Math.abs(d) < 10 ? 2 : 1)} s`) + (s.scale !== 1 ? ` · speed ×${s.scale.toFixed(4)}` : '');
+  }
+
+  /** H / J: subtitles earlier / later (0.1 s; with Shift 1 s). */
+  subShift(ms) {
+    const s = this.subs; if (!s || !s.cues.length) { flash('No subtitles on – choose some with CC'); return; }
+    s.setSync(s.delay + ms);
+    flash('Subtitles ' + this._subSyncText() + (ms < 0 ? '  (earlier)' : '  (later)'));
+  }
+
+  /**
+   * L: "this line is being said right now" – pick the line from the ones around, and the subtitles
+   * move to match. Done twice, far apart, it also fixes subtitles made for another frame rate.
+   */
+  async subSyncHere() {
+    const s = this.subs; if (!s || !s.cues.length) { flash('No subtitles on – choose some with CC'); return; }
+    if (this.playing) this.pause();
+    const now = FM.frameToUs(this.cur, this.fps) / 1000;
+    const c = s.cues;
+    let near = 0, bd = Infinity;
+    c.forEach((q, i) => { const d = Math.abs(s.shownAt(q.startMs) - now); if (d < bd) { bd = d; near = i; } });
+    const from = Math.max(0, near - 8), to = Math.min(c.length - 1, near + 8);
+    const items = [];
+    for (let i = from; i <= to; i++) {
+      const t = (c[i].text || '').replace(/\n/g, ' / ').replace(/<[^>]+>/g, '');
+      const off = (s.shownAt(c[i].startMs) - now) / 1000;
+      items.push({ label: `${off >= 0 ? '+' : ''}${off.toFixed(1)} s   ${t.length > 70 ? t.slice(0, 69) + '…' : t}`, value: String(i), sel: i === near });
+    }
+    const v = await choose('Which line is being said right now?', items);
+    $('overlay').focus();
+    if (v == null) return;
+    const cue = c[+v].startMs;
+    // two points far apart: speed and delay; otherwise just the delay
+    const prev = (s.anchors || []).filter(a => Math.abs(a.cue - cue) > 20000).pop();
+    if (prev) {
+      const scale = (now - prev.at) / (cue - prev.cue);
+      if (scale > 0.9 && scale < 1.1) {
+        s.setSync(now - cue * scale, scale, [prev, { cue, at: now }]);
+        flash(`Subtitles synced at two points (${this._subSyncText()})`, 3500);
+        return;
+      }
+    }
+    s.setSync(now - cue * s.scale, s.scale, [{ cue, at: now }]);
+    flash(`Subtitles synced: ${this._subSyncText()}  – do it again far later in the film if they drift`, 4000);
+  }
+
+  async subSyncDialog() {
+    const s = this.subs;
+    const presets = [['1', 'Same speed'], ['0.95904', 'Made for 25 fps → this is 23.976'], ['1.04271', 'Made for 23.976 → this is 25 fps'], ['0.96', 'Made for 25 fps → this is 24'], ['1.04167', 'Made for 24 → this is 25 fps'], ['1.001', 'Made for 24 → this is 23.976'], ['0.999', 'Made for 23.976 → this is 24']];
+    const known = presets.some(p => Math.abs(+p[0] - s.scale) < 1e-4);
+    const res = await dialog({
+      title: 'Subtitle timing',
+      body: `<label class="field">Delay in seconds (+ = later, − = earlier)<input id="subDelay" type="number" step="0.1" value="${(s.delay / 1000).toFixed(2)}"></label>
+        <label class="field">Frame rate fix<select id="subScale">${presets.map(p => `<option value="${p[0]}" ${Math.abs(+p[0] - s.scale) < 1e-4 ? 'selected' : ''}>${p[1]}</option>`).join('')}${known ? '' : `<option value="${s.scale}" selected>From syncing: ×${s.scale.toFixed(5)}</option>`}</select></label>
+        <p class="muted small">Quick keys while watching: <b>H</b> earlier, <b>J</b> later (0.1 s, with Shift 1 s). <b>L</b>: pick the line being said right now – do it once near the start and once near the end and the subtitles fit the whole film.</p>`,
+      buttons: [{ label: 'Reset', value: 'reset' }, { label: 'Cancel', value: null }, { label: 'Apply', value: 'ok', cls: 'primary' }],
+    });
+    $('overlay').focus();
+    if (res === 'reset') { s.setSync(0, 1, []); flash('Subtitle timing reset'); return; }
+    if (res !== 'ok') return;
+    const d = parseFloat(document.getElementById('subDelay').value) || 0, sc = parseFloat(document.getElementById('subScale').value) || 1;
+    s.setSync(d * 1000, sc, []);
+    flash('Subtitles ' + this._subSyncText());
+  }
+
   help() {
     const rows = [
       ['Space / K', 'Play / pause'], ['← →', 'Previous / next frame (hold to rewind / scan)'], [', .', 'Previous / next frame'],
       ['Shift+← →', '1 second'], ['Ctrl+← →', '10 seconds'], ['I / O', 'Mark IN / OUT – at OUT the note box opens, in the last colour used'],
       ['T', 'Title recorder (pauses) – all titles: T button on the main page'], ['\\', 'Quick marker here (playing carries on)'], ['1 – 9', 'New note in colour 1–9'], ['N / Enter / double-click', 'New note in the last colour used'], ['S', 'Playback meter (why playing is choppy)'], ['D', 'Draw on the frame'], ['Ctrl+Z', 'Undo drawing'], ['Wheel / + -', 'Zoom (drag to move)'],
-      ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed 0.25× – 4× (speed button: click = faster, right-click = slower; both come back to 1×)'], ['M', 'Mute'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
+      ['0 / Z', 'Reset zoom'], ['G', 'Go to frame / time'], ['[ ]', 'Speed 0.25× – 4× (speed button: click = faster, right-click = slower; both come back to 1×)'], ['M', 'Mute'], ['H / J', 'Subtitles 0.1 s earlier / later (Shift: 1 s) – more in CC → Timing'], ['L', 'Subtitles: pick the line being said now (twice, far apart, fixes drift too)'], ['P', 'Notes panel'], ['Home / End', 'Start / end'], ['Esc', 'Cancel / clear marks'],
     ];
     dialog({ title: 'Keyboard', body: `<table class="kbd">${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>
       <p class="muted small">${this.logLines ? esc(this.logLines.slice(-12).join('\n')).replace(/\n/g, '<br>') : ''}</p>`,
