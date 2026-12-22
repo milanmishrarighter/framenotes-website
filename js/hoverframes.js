@@ -116,6 +116,7 @@ export class HoverFrames {
       while (dec.decodeQueueSize > 4) await new Promise(r => setTimeout(r, 2));
       const p = await cur.next();
       if (!p) break;
+      if (!p.key && p.ptsUs < cur.keyPts) continue; // open GOP: frames that need the stretch before the keyframe
       dec.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.ptsUs, data: p.data }));
       const pf = e.frameOf(p.ptsUs);
       if (pf === target) break;

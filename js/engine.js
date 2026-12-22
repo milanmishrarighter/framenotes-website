@@ -57,6 +57,9 @@ export class FrameEngine {
       output: f => this._output(f),
       error: e => {
         this.log('frames: decoder error ' + e.message);
+        // nothing came out since starting at this keyframe: the decoder can't start there (some open-GOP
+        // keyframes) – next time start at the keyframe before it
+        if (this.startKeyUs != null && !this.outSinceStart) { (this.badKeys = this.badKeys || new Set()).add(this.startKeyUs); this.log(`frames: can't start decoding at ${(this.startKeyUs / 1e6).toFixed(2)} s – will start a keyframe earlier`); }
         this.decoderBroken = true; this.nextOut = -1; this.cursor = null;
         this.errors = (this.errors || 0) + 1;
         if (this.errors > 5 && this.onFatal) this.onFatal(e.message);
@@ -198,6 +201,7 @@ export class FrameEngine {
 
   _want(f, approx) {
     this.urgent = f; this.urgentApprox = approx; this.focus = f; this.gen++;
+    if (this.errors > 3) this.errors = 3; // a jump: the decoder gets another go
     return new Promise(res => { this._urgentDone = res; this._signal(); });
   }
 
@@ -277,13 +281,24 @@ export class FrameEngine {
 
   async _run(job, gen) {
     if (this.decoderBroken) this._makeDecoder();
-    const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && job.lo - this.nextOut < 6 * this.fps;
+    // carrying on is cheaper than starting again at a keyframe unless the gap is longer than a keyframe stretch
+    const reach = Math.max(6 * this.fps, (this.gopFrames || 0) * 1.2);
+    const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && job.lo - this.nextOut < reach;
     if (!canContinue) {
       this.decoder.reset();
       this.decoder.configure(this.m.decoderConfig);
       if (this.st) this.st.seeks++;
-      this.cursor = await this.m.videoCursor(this.usOf(job.lo) + Math.round(250000 / this.fps));
-      this.keyUs = this.cursor.keyPts;
+      let cur = await this.m.videoCursor(this.usOf(job.lo) + Math.round(250000 / this.fps));
+      for (let n = 0; n < 3 && this.badKeys && this.badKeys.has(cur.keyPts) && cur.keyPts > this.firstPtsUs; n++) cur = await this.m.videoCursor(cur.keyPts - 1);
+      this.cursor = cur;
+      this.keyUs = cur.keyPts;
+      this.startKeyUs = cur.keyPts; this.outSinceStart = false; this.lastKeyF = this.frameOf(cur.keyPts);
+      // filling in behind (paused, rewinding): keep everything decoded from the keyframe on, so a long
+      // keyframe stretch (10 s in many x265 encodes) is decoded once, not once for every piece
+      if (!job.urgent && !job.sharp && (this.mode === PAUSED || this.mode === BACK)) {
+        const limit = this.focus - (this.mode === BACK ? Math.floor(this.maxFrames * 0.6) * this._k : Math.min(720, Math.floor(this.maxFrames / 2)));
+        job.keepFrom = Math.max(Math.min(job.keepFrom, this.lastKeyF), limit, 0);
+      }
       this.nextOut = -1;
       this.lastOut = -1;
       this.storedApprox = false;
@@ -300,9 +315,15 @@ export class FrameEngine {
         if (this.decoderBroken) return;
         await this._waitQueue();
         const tr = performance.now();
-        const p = await this.cursor.next();
+        const cur = this.cursor; if (!cur) return; // the decoder failed meanwhile
+        const p = await cur.next();
         if (this.st) { this.st.readMs += performance.now() - tr; if (p) this.st.readBytes += p.data.length; }
         if (!p) { eof = true; break; }
+        if (this.decoderBroken || this.cursor !== cur) return;
+        // frames just after a keyframe that are shown before it (open GOP) need the stretch before it:
+        // after starting at that keyframe they can't be decoded – and aren't shown anyway
+        if (!p.key && p.ptsUs < this.keyUs) continue;
+        if (p.key) { const kf = this.frameOf(p.ptsUs); if (this.lastKeyF != null && kf > this.lastKeyF) this.gopFrames = Math.max(this.gopFrames || 0, Math.min(kf - this.lastKeyF, Math.round(20 * this.fps))); this.lastKeyF = kf; }
         this.decoder.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.ptsUs, data: p.data }));
         if (this.frameOf(p.ptsUs) > job.hi) fedPastHi++;
         // the decoder keeps a few frames back for reordering; if it holds on too long, wait for it
@@ -343,6 +364,7 @@ export class FrameEngine {
       let cs = null; try { cs = frame.colorSpace && frame.colorSpace.toJSON ? frame.colorSpace.toJSON() : null; } catch (e) {}
       this.frameInfo = { format: frame.format, colorSpace: cs, codedWidth: frame.codedWidth, codedHeight: frame.codedHeight, displayWidth: frame.displayWidth, displayHeight: frame.displayHeight };
     }
+    this.outSinceStart = true; this.errors = 0;
     if (frame.timestamp < this.keyUs) { frame.close(); return; } // leading frames of an open GOP
     this.lastOut = Math.max(this.lastOut, idx);
     this.nextOut = idx + 1;
