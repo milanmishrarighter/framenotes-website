@@ -73,6 +73,17 @@ export class Player {
     this.engine.exposure = Settings.brightness;
     this.engine.onHdr = () => { this._applyBrightness(Settings.brightness, false); this._hdrBadge(); }; // slider now works inside the HDR conversion
     this.engine.onEnded = () => this.pause();
+    // the decoded frames show the file's real frame rate: use it (notes are kept by time, so they stay put)
+    this.engine.onFpsWrong = async (v, at) => {
+      const was = this.fps, us = FM.frameToUs(Math.max(0, at ?? this.cur), was), play = this.playing;
+      if (play) this.pause();
+      await Store.set('fps:' + this.fileKey, v);
+      if (this.hover) { this.hover.close(); this.hover = null; }
+      this.engine.setFps(v);
+      this.goTo(FM.usToFrame(us, v));
+      this._renderNotes(); this._drawTimeline();
+      flash(`Frame rate corrected: ${FM.fpsLabel(v)} fps (was ${FM.fpsLabel(was)}) – measured from the video itself`, 5000);
+    };
     this.engine.onFatal = msg => flash('Video decoder failed: ' + msg, 5000);
     this.audio = new AudioPlayer(m, s => this.log(s));
     const savedAudio = await Store.get('audiosel:' + this.fileKey);
@@ -1178,6 +1189,7 @@ export class Player {
           hdr: m.hdr, colourFrom: m.colourFrom, hdrPeak: m.hdrPeak, track: { codec: vt.codec || vt.codec4, transfer: vt.transfer, primaries: vt.primaries, matrix: vt.matrix, fullRange: vt.fullRange, bitDepth: vt.bitDepth, maxCLL: vt.maxCLL, masteringMax: vt.masteringMax },
           decoderColorSpace: m.decoderConfig.colorSpace || null },
         decoderFrame: e.frameInfo || null,
+        timing: e.timing ? e.timing() : null,
         picture: { width: c.width, height: c.height, hdrConverter: e.hdr ? (e.hdr === e.hdrOut ? 'HDR screen' : 'tone-mapped') : 'none (browser)', look: e.hdr && e.hdr.look, path: e.hdr && (e.hdr.path || e.hdr.route), useRaw: e.hdr && e.hdr.useRaw, exposure: e.exposure },
         settings: { hdrLook: Settings.hdrLook, hdrOutput: Settings.hdrOutput, brightness: Settings.brightness },
         screen: { hdr: matchMedia('(dynamic-range: high)').matches, wideGamut: matchMedia('(color-gamut: p3)').matches, dpr: window.devicePixelRatio, w: screen.width, h: screen.height, colorDepth: screen.colorDepth },

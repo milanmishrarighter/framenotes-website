@@ -4,6 +4,7 @@
 
 import { HdrConverter } from './hdr.js';
 import { Settings } from './store.js';
+import { snapFps } from './source.js';
 
 const PAUSED = 'paused', PLAY = 'play', FWD = 'fwd', BACK = 'back';
 
@@ -74,12 +75,49 @@ export class FrameEngine {
   usOf(frame) { return this.firstPtsUs + Math.round(frame * 1e6 / this.fps); }
   clamp(f) { return Math.max(0, Math.min(f, this.totalFrames - 1)); }
 
+  /**
+   * The frame rate the file states (or that was guessed from a few timestamps) can be wrong; the
+   * frames the decoder hands out, one after another, show the real one. Two measurements in a row
+   * that disagree by more than 3% call onFpsWrong(measured).
+   */
+  _probeFps(ts) {
+    const last = this.probeLast; this.probeLast = ts;
+    if (last == null || ts <= last) return;
+    const d = ts - last;
+    const pr = this.probe = this.probe || { d: [] };
+    pr.d.push(d);
+    (this.recentDeltas = this.recentDeltas || []).push(Math.round(d)); if (this.recentDeltas.length > 64) this.recentDeltas.shift();
+    if (pr.d.length < 48) return;
+    const v = pr.d.slice().sort((a, b) => a - b), med = v[v.length >> 1];
+    const ok = pr.d.filter(x => x > med * 0.5 && x < med * 1.5);
+    pr.d = [];
+    if (ok.length < 40) return; // too uneven to tell (variable frame rate)
+    const fps = snapFps(1e6 * ok.length / ok.reduce((a, b) => a + b, 0));
+    this.measuredFps = fps;
+    if (Math.abs(fps - this.fps) / this.fps < 0.03 || fps < 5 || fps > 300) { pr.wrong = 0; return; }
+    pr.wrong = (pr.wrong || 0) + 1;
+    if (pr.wrong >= 2 && this.onFpsWrong && !this.fpsFixed) {
+      this.fpsFixed = true;
+      this.log(`frames: the frames come ${fps.toFixed(3)} per second, not ${this.fps.toFixed(3)} – frame rate corrected`);
+      const at = this.urgent >= 0 ? this.urgent : this.focus; // where the picture is going, in old frame numbers
+      setTimeout(() => this.onFpsWrong(fps, at), 0);
+    }
+  }
+
+  /** Timing details for picture reports. */
+  timing() {
+    return { fps: this.fps, measuredFps: this.measuredFps || null, keyframeStretchFrames: this.gopFrames || null, holesNearby: [...this.holes].filter(h => Math.abs(h - this.shown) < 200).slice(0, 40),
+      cachedNearby: [...this.cache.keys()].filter(k => Math.abs(k - this.shown) < 30).sort((a, b) => a - b), recentFrameGapsUs: this.recentDeltas || [], badKeyframesS: [...(this.badKeys || [])].map(u => +(u / 1e6).toFixed(3)), stride: this.stride || 1 };
+  }
+
   setFps(f) {
     if (!f || Math.abs(f - this.fps) < 1e-9) return;
     this.fps = f;
     this.totalFrames = this.m.durationUs ? Math.max(1, Math.floor((this.m.durationUs - this.firstPtsUs) * f / 1e6)) : Infinity;
     for (const b of this.cache.values()) b.close();
-    this.cache.clear(); this.holes.clear(); this.nextOut = -1;
+    this.cache.clear(); this.holes.clear(); this.failures.clear(); this.nextOut = -1;
+    // the decoder's position is counted in frame numbers too: start again from a keyframe
+    this.cursor = null; this.lastOut = -1; this.runFrom = null; this.probeLast = null;
     this.shown = -1;
     this.gen++; this._signal();
   }
@@ -263,8 +301,17 @@ export class FrameEngine {
       if (this.errors > 5) { await new Promise(r => { this._wake = r; }); continue; } // decoder can't work: stop trying
       const job = this._choose();
       if (!job) { await new Promise(r => { this._wake = r; }); continue; }
+      const before = this.cache.size + ':' + this.holes.size + ':' + this.lastOut + ':' + this.urgent;
       try { await this._run(job, this.gen); }
       catch (e) { this.log('frames: decode error ' + (e && e.message)); this.nextOut = -1; await new Promise(r => setTimeout(r, 50)); }
+      // safety net: a job that changes nothing must not run again at once (the page would hang) –
+      // start the decoder afresh, and give up on that frame if it still doesn't come
+      if (before === this.cache.size + ':' + this.holes.size + ':' + this.lastOut + ':' + this.urgent) {
+        this.stuck = (this.stuck || 0) + 1;
+        this.cursor = null; this.nextOut = -1;
+        if (this.stuck >= 4) { this.holes.add(job.hi); this.log(`frames: frame ${job.hi} doesn't come – skipped`); this.stuck = 0; }
+        await new Promise(r => setTimeout(r, 15));
+      } else this.stuck = 0;
     }
   }
 
@@ -283,7 +330,7 @@ export class FrameEngine {
     if (this.decoderBroken) this._makeDecoder();
     // carrying on is cheaper than starting again at a keyframe unless the gap is longer than a keyframe stretch
     const reach = Math.max(6 * this.fps, (this.gopFrames || 0) * 1.2);
-    const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && job.lo - this.nextOut < reach;
+    const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && this.lastOut < job.lo && job.lo - this.nextOut < reach;
     if (!canContinue) {
       this.decoder.reset();
       this.decoder.configure(this.m.decoderConfig);
@@ -293,6 +340,7 @@ export class FrameEngine {
       this.cursor = cur;
       this.keyUs = cur.keyPts;
       this.startKeyUs = cur.keyPts; this.outSinceStart = false; this.lastKeyF = this.frameOf(cur.keyPts);
+      this.probeLast = null; this.runFrom = this.lastKeyF;
       // filling in behind (paused, rewinding): keep everything decoded from the keyframe on, so a long
       // keyframe stretch (10 s in many x265 encodes) is decoded once, not once for every piece
       if (!job.urgent && !job.sharp && (this.mode === PAUSED || this.mode === BACK)) {
@@ -346,7 +394,13 @@ export class FrameEngine {
     if (!job.approx && gen === this.gen) {
       const seen = this.jobSeen || new Set();
       if (eof) { for (let f = job.lo; f <= Math.min(job.hi, this.totalFrames - 1); f++) if (!seen.has(f) && !this.cache.has(f)) this.holes.add(f); }
-      else if (!seen.has(job.lo) && !this.cache.has(job.lo)) {
+      else {
+        // numbers the decoder went past without a frame (frames come out in order): this file has no
+        // frame there – a frame rate that doesn't fit, or an uneven one. Skipped from now on.
+        const from = Math.max(job.lo, this.runFrom ?? job.lo), to = Math.min(job.hi, this.lastOut - 1);
+        for (let f = from; f <= to; f++) if (!seen.has(f) && !this.cache.has(f)) this.holes.add(f);
+      }
+      if (!eof && !seen.has(job.lo) && !this.cache.has(job.lo) && !this.holes.has(job.lo)) {
         const n = (this.failures.get(job.lo) || 0) + 1;
         this.failures.set(job.lo, n);
         if (n >= 3) { this.holes.add(job.lo); this.log(`frames: frame ${job.lo} can't be decoded – skipped`); }
@@ -366,6 +420,7 @@ export class FrameEngine {
     }
     this.outSinceStart = true; this.errors = 0;
     if (frame.timestamp < this.keyUs) { frame.close(); return; } // leading frames of an open GOP
+    this._probeFps(frame.timestamp);
     this.lastOut = Math.max(this.lastOut, idx);
     this.nextOut = idx + 1;
     const job = this.job;
@@ -548,9 +603,12 @@ export class FrameEngine {
     const interval = 1000 * (next - cur) * dir / (this.fps * (this.scanSpeed || 1));
     if (this.scanDue == null) this.scanDue = this.scanStart + interval;
     if (now < this.scanDue - 2) return;
-    if (!this.cache.has(next)) return; // decoder behind: wait for the frame
-    this.showNow(next);
-    this.focus = next;
+    let nx = next;
+    for (let n = 0; n < 8 && this.holes.has(nx); n++) nx += dir * Math.max(1, k); // frames that can't be decoded: step over them
+    if (nx < 0 || nx >= this.totalFrames) return;
+    if (!this.cache.has(nx)) return; // decoder behind: wait for the frame
+    this.showNow(nx);
+    this.focus = nx;
     this._signal();
     // the next frame is due one interval later – but never earlier than half an interval from now,
     // so a late frame isn't followed by a burst
