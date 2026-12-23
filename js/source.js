@@ -144,6 +144,9 @@ export class Media {
       if (!m.durationUs && s.n) m.durationUs = s.pts[s.n - 1];
     }
     m.fps = m.fps || 24000 / 1001;
+    m.startPtsUs = m.firstPtsUs;
+    m.ptsSamples = await m._samplePts().catch(() => []);
+    m.firstPtsUs = m.firstPtsFor(m.fps);
     m.audioTracks = m.c.tracks.filter(t => t.kind === 'audio').map(t => {
       const a = audioCodec(t, m.kind);
       const parts = [t.name, t.lang && t.lang !== 'und' ? t.lang : '', a.label, t.channels ? t.channels + 'ch' : ''].filter(Boolean);
@@ -151,6 +154,40 @@ export class Media {
     });
     m.subtitleTracks = m.c.tracks.filter(t => t.kind === 'subtitle');
     return m;
+  }
+
+  /** Video timestamps from places all over the film. */
+  async _samplePts() {
+    const out = [], places = 10;
+    if (this.kind === 'mkv') {
+      const cl = this.c.clusters, pick = new Set();
+      for (let i = 0; i < places; i++) pick.add(Math.floor(i * (cl.length - 1) / (places - 1)));
+      for (const i of pick) {
+        if (!cl[i]) continue;
+        const { packets } = await this.c.cluster(cl[i].pos);
+        out.push(...packets.filter(p => p.track === this.vt.number).slice(0, 60).map(p => p.ptsUs));
+      }
+    } else {
+      const s = this.vt.samples;
+      for (let i = 0; i < places; i++) { const a = Math.floor(i * Math.max(0, s.n - 60) / (places - 1)); for (let j = a; j < Math.min(s.n, a + 60); j++) out.push(s.pts[j]); }
+    }
+    return out;
+  }
+
+  /**
+   * The time of frame 0, so that the film's frames land on whole frame numbers. The first timestamp alone
+   * isn't enough: in some files the film sits half a frame away from it, and then rounding gives two
+   * frames the same number (one is lost) and leaves other numbers without a frame.
+   */
+  firstPtsFor(fps) {
+    const start = this.startPtsUs, v = this.ptsSamples || [];
+    if (v.length < 24) return start;
+    const d = 1e6 / fps;
+    const cost = off => { let c = 0; for (const t of v) { const x = (t - start) / d - off, r = x - Math.round(x); c += r * r * r * r; } return c / v.length; };
+    let best = 0, bestCost = cost(0);
+    if (bestCost < 0.0005) return start; // lands well already (within about 0.15 of a frame)
+    for (let i = -49; i <= 50; i++) { const c = cost(i / 100); if (c < bestCost) { bestCost = c; best = i / 100; } }
+    return Math.round(start + best * d);
   }
 
   /** Decode-order video packets starting at the keyframe at or before tUs. Has next() -> packet or null. */

@@ -62,7 +62,7 @@ export class Player {
     }
     const m = this.media;
     const fpsOverride = await Store.get('fps:' + this.fileKey);
-    if (fpsOverride) m.fps = fpsOverride;
+    if (fpsOverride) { m.fps = fpsOverride; m.firstPtsUs = m.firstPtsFor(m.fps); }
     const budget = this._cacheBudgetMB() * 1048576;
     const stageW = Math.round($('stagewrap').clientWidth * (window.devicePixelRatio || 1));
     // screen in HDR mode: HDR films shown in real HDR, like PotPlayer. Set up for every film – many
@@ -237,8 +237,14 @@ export class Player {
       const c = $('video'), ctx = c.getContext('2d');
       const e = this.engine;
       // zoomed in while paused: the full-size copy of this frame, once it is there
-      const sharp = e && e.sharp && e.sharp.frame === this.cur && this.view.scale > 1.2 ? e.sharp.bmp : null;
-      if (e && !sharp && this.view.scale > 1.2 && !this.playing && !e.scanning) e.requestSharp(this.cur);
+      // (also when the cached frames are smaller than the picture on screen, after resting on a frame)
+      const zoomed = this.view.scale > 1.2, soft = e && e.cacheW < Math.min(e.fullW, this.picRect().w) * 0.97;
+      const sharp = e && e.sharp && e.sharp.frame === this.cur && (zoomed || soft) && !this.playing && !e.scanning ? e.sharp.bmp : null;
+      clearTimeout(this.sharpT);
+      if (e && !sharp && (zoomed || soft) && !this.playing && !e.scanning) {
+        if (zoomed) e.requestSharp(this.cur, true);
+        else { const f = this.cur; this.sharpT = setTimeout(() => { if (this.engine === e && !e.closed && f === this.cur && !this.playing && !e.scanning) e.requestSharp(f, false); }, 300); }
+      }
       const bmp = sharp || (e && e.bitmap);
       let hdrShown = false;
       if (bmp && bmp.gpu) {
@@ -1219,8 +1225,8 @@ export class Player {
     let tab; try { tab = sessionStorage.getItem('fn_tab') || String(Math.random()).slice(2); sessionStorage.setItem('fn_tab', tab); } catch (e) { tab = 'x'; }
     let open = null; try { open = JSON.parse(localStorage.getItem('fn_film_open') || 'null'); } catch (e) {}
     const crashed = open && (open.tab === tab || Date.now() - open.beat > 20000);
-    if (crashed && !Settings.cacheMB && Settings.autoCacheMB > 512) {
-      Settings.autoCacheMB = Math.max(512, Math.round(Settings.autoCacheMB / 2 / 128) * 128);
+    if (crashed && !Settings.cacheMB && Settings.autoCacheMB > 1024) {
+      Settings.autoCacheMB = Math.max(1024, Math.round(Settings.autoCacheMB / 2 / 128) * 128);
       this.crashNote = `The page closed unexpectedly last time – frame cache lowered to ${Settings.autoCacheMB} MB to keep it stable`;
       this.log('frames: ' + this.crashNote);
       setTimeout(() => flash(this.crashNote, 6000), 1500);

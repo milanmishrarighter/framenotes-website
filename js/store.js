@@ -64,7 +64,7 @@ export const Settings = {
   get cacheMB() { try { return +(localStorage.getItem('fn_cache_mb') || 0) || 0; } catch (e) { return 0; } },
   set cacheMB(v) { try { localStorage.setItem('fn_cache_mb', String(v)); } catch (e) {} },
   /** The automatic frame cache (MB): 1.5 GB, smaller after the page died while a film was open. */
-  get autoCacheMB() { try { return +(localStorage.getItem('fn_cache_auto') || 0) || 1536; } catch (e) { return 1536; } },
+  get autoCacheMB() { try { return +(localStorage.getItem('fn_cache_auto') || 0) ? Math.max(1024, +localStorage.getItem('fn_cache_auto')) : 1536; } catch (e) { return 1536; } },
   set autoCacheMB(v) { try { localStorage.setItem('fn_cache_auto', String(v)); } catch (e) {} },
 };
 

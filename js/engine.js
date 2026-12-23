@@ -20,7 +20,11 @@ export class FrameEngine {
     // frames are cached at the size the picture is shown (a 4K frame on a 2K-wide view needs a quarter
     // of the memory); a full-size copy of the frame on screen is made when zooming in while paused
     const dw = media.displayWidth || media.width, dh = media.displayHeight || media.height;
-    const tw = Math.min(dw, Math.max(960, Math.round(targetWidth || dw)));
+    // …and small enough for a useful number of frames: rewinding needs seconds of them, because the
+    // decoder only goes forwards from keyframes that can be 10 s apart. Paused, the frame on screen is
+    // replaced by a full-size copy.
+    const fits = Math.sqrt(budgetBytes / (150 * 4) * dw / dh);
+    const tw = Math.min(dw, Math.max(960, Math.round(Math.min(targetWidth || dw, Math.max(1600, fits)))));
     this.cacheW = tw; this.cacheH = Math.max(2, Math.round(tw * dh / dw));
     this.fullW = dw; this.fullH = dh;
     this.onSharp = onSharp || (() => {});
@@ -43,6 +47,7 @@ export class FrameEngine {
     this.lastOut = -1;
     this.job = null;
     this.pendingBitmaps = 0;
+    this.making = new Set(); // frames being turned into pictures right now
     this.jumpTo = -1;
     this.clock = null; // () => media µs or null, while playing
     this._wake = null;
@@ -106,13 +111,14 @@ export class FrameEngine {
 
   /** Timing details for picture reports. */
   timing() {
-    return { fps: this.fps, measuredFps: this.measuredFps || null, keyframeStretchFrames: this.gopFrames || null, holesNearby: [...this.holes].filter(h => Math.abs(h - this.shown) < 200).slice(0, 40),
+    return { firstPtsUs: this.firstPtsUs, startPtsUs: this.m.startPtsUs, slots: this.maxFrames, fps: this.fps, measuredFps: this.measuredFps || null, keyframeStretchFrames: this.gopFrames || null, holesNearby: [...this.holes].filter(h => Math.abs(h - this.shown) < 200).slice(0, 40),
       cachedNearby: [...this.cache.keys()].filter(k => Math.abs(k - this.shown) < 30).sort((a, b) => a - b), recentFrameGapsUs: this.recentDeltas || [], badKeyframesS: [...(this.badKeys || [])].map(u => +(u / 1e6).toFixed(3)), stride: this.stride || 1 };
   }
 
   setFps(f) {
     if (!f || Math.abs(f - this.fps) < 1e-9) return;
     this.fps = f;
+    this.firstPtsUs = this.m.firstPtsFor ? this.m.firstPtsFor(f) : this.firstPtsUs;
     this.totalFrames = this.m.durationUs ? Math.max(1, Math.floor((this.m.durationUs - this.firstPtsUs) * f / 1e6)) : Infinity;
     for (const b of this.cache.values()) b.close();
     this.cache.clear(); this.holes.clear(); this.failures.clear(); this.nextOut = -1;
@@ -258,7 +264,8 @@ export class FrameEngine {
   get _k() { return this.mode === PAUSED ? 1 : (this.stride || 1); }
 
   /** A full-size copy of frame f (for zooming in while paused). */
-  requestSharp(f) {
+  requestSharp(f, now) {
+    this.sharpNow = !!now; // zoomed in: before anything else; otherwise once the frames around are ready
     if (this.cacheW >= this.fullW || (this.sharp && this.sharp.frame === f) || this.sharpWant === f) return;
     this.sharpWant = f;
     this._signal();
@@ -271,7 +278,8 @@ export class FrameEngine {
       else return { lo: this.urgentApprox ? u : Math.max(0, u - 8), hi: u, urgent: true, approx: this.urgentApprox, keepFrom: this.urgentApprox ? u : Math.max(0, u - 8) };
     }
     const f = this.focus, slots = this.maxFrames;
-    if (this.mode === PAUSED && this.sharpWant >= 0 && this.sharpWant === f && this.cache.has(f)) return { lo: f, hi: f, keepFrom: f, sharp: true };
+    const sharp = this.mode === PAUSED && this.sharpWant >= 0 && this.sharpWant === f && this.cache.has(f) ? { lo: f, hi: f, keepFrom: f, sharp: true } : null;
+    if (sharp && this.sharpNow) return sharp;
     if (this.mode === PAUSED) {
       const fwd = Math.min(120, Math.floor(slots / 4)), back = Math.min(720, Math.floor(slots / 2));
       if (this._missing(f)) return { lo: f, hi: f, keepFrom: f };
@@ -280,6 +288,7 @@ export class FrameEngine {
       let m = this._firstMissing(f + 1, f + near); if (m >= 0) return { lo: m, hi: f + near, keepFrom: m };
       m = this._lastMissing(f - back, f - 1); if (m >= 0) return { lo: Math.max(f - back, m - 47), hi: m, keepFrom: Math.max(f - back, m - 200) };
       m = this._firstMissing(f + 1, f + fwd); if (m >= 0) return { lo: m, hi: f + fwd, keepFrom: m };
+      if (sharp) return sharp;
     } else if (this.mode === PLAY || this.mode === FWD) {
       // fast playing: further ahead, and only the frames that will be shown (every k-th)
       const k = this._k, r = Math.max(1, this.mode === PLAY ? (this.rate || 1) : (this.scanSpeed || 1));
@@ -287,7 +296,7 @@ export class FrameEngine {
       const m = this._firstMissing(f, f + ahead, k); if (m >= 0) return { lo: m, hi: f + ahead, keepFrom: m, k };
     } else if (this.mode === BACK) {
       const k = this._k;
-      const behind = Math.max(16, Math.floor(slots * 0.6)) * k;
+      const behind = Math.max(16, Math.floor(slots * 0.8)) * k;
       const hi = this._lastMissing(f - behind, f, k);
       // nearest frames first: the decoder only goes forwards, so a big chunk would deliver the frame
       // needed next last of all
@@ -302,11 +311,12 @@ export class FrameEngine {
       const job = this._choose();
       if (!job) { await new Promise(r => { this._wake = r; }); continue; }
       const before = this.cache.size + ':' + this.holes.size + ':' + this.lastOut + ':' + this.urgent;
-      try { await this._run(job, this.gen); }
+      let waited = false;
+      try { waited = await this._run(job, this.gen) === 'waited'; }
       catch (e) { this.log('frames: decode error ' + (e && e.message)); this.nextOut = -1; await new Promise(r => setTimeout(r, 50)); }
       // safety net: a job that changes nothing must not run again at once (the page would hang) –
       // start the decoder afresh, and give up on that frame if it still doesn't come
-      if (before === this.cache.size + ':' + this.holes.size + ':' + this.lastOut + ':' + this.urgent) {
+      if (!waited && !job.sharp && before === this.cache.size + ':' + this.holes.size + ':' + this.lastOut + ':' + this.urgent) {
         this.stuck = (this.stuck || 0) + 1;
         this.cursor = null; this.nextOut = -1;
         if (this.stuck >= 4) { this.holes.add(job.hi); this.log(`frames: frame ${job.hi} doesn't come – skipped`); this.stuck = 0; }
@@ -328,6 +338,9 @@ export class FrameEngine {
 
   async _run(job, gen) {
     if (this.decoderBroken) this._makeDecoder();
+    // the wanted frame is already decoded and just being turned into a picture: going back to the
+    // keyframe for it would throw away the decoder's place
+    if (!job.sharp && this.making.has(job.lo)) { while (this.making.has(job.lo) && !this.closed) await new Promise(r => setTimeout(r, 1)); return 'waited'; }
     // carrying on is cheaper than starting again at a keyframe unless the gap is longer than a keyframe stretch
     const reach = Math.max(6 * this.fps, (this.gopFrames || 0) * 1.2);
     const canContinue = this.cursor && this.nextOut >= 0 && this.nextOut <= job.lo && this.lastOut < job.lo && job.lo - this.nextOut < reach;
@@ -344,7 +357,7 @@ export class FrameEngine {
       // filling in behind (paused, rewinding): keep everything decoded from the keyframe on, so a long
       // keyframe stretch (10 s in many x265 encodes) is decoded once, not once for every piece
       if (!job.urgent && !job.sharp && (this.mode === PAUSED || this.mode === BACK)) {
-        const limit = this.focus - (this.mode === BACK ? Math.floor(this.maxFrames * 0.6) * this._k : Math.min(720, Math.floor(this.maxFrames / 2)));
+        const limit = this.focus - (this.mode === BACK ? Math.floor(this.maxFrames * 0.8) * this._k : Math.min(720, Math.floor(this.maxFrames / 2)));
         job.keepFrom = Math.max(Math.min(job.keepFrom, this.lastKeyF), limit, 0);
       }
       this.nextOut = -1;
@@ -437,20 +450,23 @@ export class FrameEngine {
       return;
     }
     let want = false;
-    if (job) want = (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx) && !(job.k > 1 && idx % job.k !== 0)) || (job.approx && !this.storedApprox);
-    else want = !this.cache.has(idx) && Math.abs(idx - this.focus) < this.maxFrames / 2;
+    // the decoder runs a little past what was asked for: keep those frames too, they are needed next
+    // (dropping them meant decoding again from the keyframe)
+    const room = this.maxFrames * 0.8 * this._k, extra = this.mode !== BACK && idx > this.focus && idx - this.focus < room && !this.cache.has(idx) && !(this._k > 1 && idx % this._k !== 0);
+    if (job) want = (idx > job.hi && !job.sharp && !job.approx && extra) || (idx >= job.keepFrom && idx <= job.hi && !this.cache.has(idx) && !(job.k > 1 && idx % job.k !== 0)) || (job.approx && !this.storedApprox);
+    else want = extra || (!this.cache.has(idx) && Math.abs(idx - this.focus) < this.maxFrames / 2);
     if (!want) { frame.close(); return; }
     if (job && job.approx) this.storedApprox = true;
-    this.pendingBitmaps++;
+    this.pendingBitmaps++; this.making.add(idx);
     this._toBitmap(frame).then(bmp => {
       frame.close();
-      this.pendingBitmaps--;
+      this.pendingBitmaps--; this.making.delete(idx);
       if (this.closed) { bmp.close(); return; }
       if (this._store(idx, bmp)) {
         if (job && job.urgent && (idx === job.hi || job.approx) && (this.urgent === job.hi)) { this.urgent = -1; this._urgentStored(idx, job.approx); }
         else if (this.mode === PAUSED && idx === this.focus && this.shown !== idx && this.urgent < 0) this.showNow(idx);
       }
-    }, () => { frame.close(); this.pendingBitmaps--; });
+    }, () => { frame.close(); this.pendingBitmaps--; this.making.delete(idx); });
   }
 
   /** HDR frames are converted to normal brightness here; others the browser turns into bitmaps. */
